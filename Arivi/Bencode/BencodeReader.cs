@@ -1,49 +1,41 @@
-#nullable enable
 using System;
 using System.Collections.Generic;
-using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 
 namespace Arivi.Bencode;
 
 public static class BencodeReader
 {
-    /// <summary>Maximum container nesting. Real torrents rarely exceed 5; this stops "llll…" stack-overflow attacks.</summary>
+    /// <summary>
+    /// Maximum container nesting. Real torrents rarely exceed 5; the cap stops "llll…" input
+    /// from overflowing the stack through recursion.
+    /// </summary>
     public const int DefaultMaxDepth = 64;
 
-    /// <summary>Parses <paramref name="data"/>. The input is copied so the document owns its buffer.</summary>
-    public static BencodeDocument Parse(ReadOnlyMemory<byte> data, int maxDepth = DefaultMaxDepth) =>
-        ParseOwned(data.ToArray(), maxDepth);
+    /// <summary>
+    /// Parses <paramref name="data"/>. Malformed input is reported through the returned
+    /// <see cref="ParseResult"/>, never by an exception, which suits untrusted peer/tracker data.
+    /// The input is copied, so the document owns its buffer.
+    /// </summary>
+    public static ParseResult Parse(ReadOnlyMemory<byte> data, int maxDepth = DefaultMaxDepth)
+    {
+        byte[] buffer = data.ToArray();
+        var parser = new Parser(buffer, maxDepth);
+        NodeResult root = parser.ParseDocument();
+
+        return root.Success
+            ? new ParseResult(true, new BencodeDocument(buffer, root.Value, parser.InfoOffset, parser.InfoLength), null, 0)
+            : new ParseResult(false, null, root.Message, root.Offset);
+    }
+
+    /// <summary>Outcome of parsing a single node. Internal to the parser; the public type is <see cref="ParseResult"/>.</summary>
+    private readonly record struct NodeResult(bool Success, BValue Value, string Message, int Offset);
 
     /// <summary>
-    /// Zero-copy overload: the document keeps <paramref name="buffer"/>, so the caller must not modify it afterwards.
+    /// Recursive-descent parser over a byte array. Every Parse* method returns a
+    /// <see cref="NodeResult"/>, so malformed input never throws. A failed result is
+    /// passed up unchanged by returning it directly.
     /// </summary>
-    public static BencodeDocument ParseOwned(byte[] buffer, int maxDepth = DefaultMaxDepth)
-    {
-        var parser = new Parser(buffer, maxDepth);
-        return parser.TryParseDocument(out var document)
-            ? document
-            : throw new BencodeParseException(parser.ErrorMessage!, parser.ErrorOffset);
-    }
-
-    /// <summary>Non-throwing parse: malformed input costs no exception, which matters for untrusted peer/tracker data.</summary>
-    public static bool TryParse(
-        ReadOnlyMemory<byte> data,
-        [NotNullWhen(true)] out BencodeDocument? document,
-        [NotNullWhen(false)] out BencodeParseException? error,
-        int maxDepth = DefaultMaxDepth)
-    {
-        var parser = new Parser(data.ToArray(), maxDepth);
-        if (parser.TryParseDocument(out document))
-        {
-            error = null;
-            return true;
-        }
-
-        error = new BencodeParseException(parser.ErrorMessage!, parser.ErrorOffset);
-        return false;
-    }
-
     private ref struct Parser(byte[] data, int maxDepth)
     {
         private const byte IntStart = (byte)'i';
@@ -51,85 +43,76 @@ public static class BencodeReader
         private const byte DictStart = (byte)'d';
         private const byte End = (byte)'e';
         private const byte Colon = (byte)':';
-        private const int MaxLengthDigits = 10; // int.MaxValue
+        private const int MaxLengthDigits = 10; // digits in int.MaxValue
 
         private int _pos;
-        private int _infoOffset = -1;
+        private int _infoOffset = -1; // -1 means "not seen"
         private int _infoLength;
 
-        public string? ErrorMessage { get; private set; }
-        public int ErrorOffset { get; private set; }
+        // Location of the root dictionary's "info" value, so the info-hash can be computed
+        // over its exact original bytes.
+        public readonly int InfoOffset => _infoOffset;
+        public readonly int InfoLength => _infoLength;
 
-        public bool TryParseDocument([NotNullWhen(true)] out BencodeDocument? document)
+        public NodeResult ParseDocument()
         {
-            document = null;
-
             if (data.Length == 0)
                 return Fail("Input is empty", 0);
 
-            if (ParseValue(depth: 0) is not { } root)
-                return false;
+            NodeResult root = ParseValue(depth: 0);
+            if (!root.Success)
+                return root;
 
-            if (_pos != data.Length)
-                return Fail("Trailing data after the root value", _pos);
-
-            document = new BencodeDocument(data, root, _infoOffset, _infoLength);
-            return true;
+            // A bencode document is exactly one value; anything after it is an error.
+            return _pos == data.Length
+                ? root
+                : Fail("Trailing data after the root value", _pos);
         }
 
-        // Every Parse* returns null on failure with ErrorMessage/ErrorOffset set; no exceptions on the hot path.
-        private BValue? ParseValue(int depth)
+        // The first byte of a value tells us its type: i, l, d, or a digit (string length).
+        private NodeResult ParseValue(int depth)
         {
-            if ((uint)_pos >= (uint)data.Length)
-            {
-                Fail("Unexpected end of input", _pos);
-                return null;
-            }
+            if (_pos >= data.Length)
+                return Fail("Unexpected end of input", _pos);
 
-            switch (data[_pos])
+            byte token = data[_pos];
+            return token switch
             {
-                case IntStart: return ParseInteger();
-                case ListStart: return ParseList(depth);
-                case DictStart: return ParseDictionary(depth);
-                case >= (byte)'0' and <= (byte)'9': return ParseString();
-                default:
-                    Fail("Unexpected token", _pos);
-                    return null;
-            }
+                IntStart => ParseInteger(),
+                ListStart => ParseList(depth),
+                DictStart => ParseDictionary(depth),
+                _ when IsDigit(token) => ParseString(),
+                _ => Fail("Unexpected token", _pos),
+            };
         }
 
-        private BInteger? ParseInteger()
+        // Format: i<digits>e, optionally with a leading '-'. Canonical form only.
+        private NodeResult ParseInteger()
         {
-            int start = ++_pos;
+            int start = ++_pos; // skip 'i'
+
             int length = data.AsSpan(start).IndexOf(End);
             if (length < 0)
-            {
-                Fail("Unterminated integer", start);
-                return null;
-            }
+                return Fail("Unterminated integer", start);
 
             ReadOnlySpan<byte> text = data.AsSpan(start, length);
-            ReadOnlySpan<byte> digits = text is [(byte)'-', ..] ? text[1..] : text;
+            bool negative = text is [(byte)'-', ..];
+            ReadOnlySpan<byte> digits = negative ? text[1..] : text;
 
-            if (digits.IsEmpty ||
-                digits.ContainsAnyExceptInRange((byte)'0', (byte)'9') ||
-                (digits[0] == (byte)'0' && (digits.Length > 1 || digits.Length != text.Length))) // "01", "-0"
-            {
-                Fail("Invalid or non-canonical integer", start);
-                return null;
-            }
+            // Rejects "", "i-e", "01", and "-0" (negative zero is non-canonical).
+            if (!IsCanonicalNumber(digits) || (negative && digits[0] == (byte)'0'))
+                return Fail("Invalid or non-canonical integer", start);
 
+            // Syntax is valid at this point, so a failure here can only mean overflow.
             if (!long.TryParse(text, CultureInfo.InvariantCulture, out long value))
-            {
-                Fail("Integer is outside Int64 range", start);
-                return null;
-            }
+                return Fail("Integer is outside Int64 range", start);
 
-            _pos = start + length + 1;
-            return new BInteger(value);
+            _pos = start + length + 1; // skip digits and 'e'
+            return Ok(new BInteger(value));
         }
 
-        private BString? ParseString()
+        // Format: <length>:<bytes>. The body is a slice of the input buffer, not a copy.
+        private NodeResult ParseString()
         {
             int start = _pos;
 
@@ -137,106 +120,94 @@ public static class BencodeReader
             int window = Math.Min(MaxLengthDigits + 1, data.Length - start);
             int colon = data.AsSpan(start, window).IndexOf(Colon);
             if (colon <= 0)
-            {
-                Fail("Invalid string length", start);
-                return null;
-            }
+                return Fail("Invalid string length", start);
 
             ReadOnlySpan<byte> digits = data.AsSpan(start, colon);
-            if (digits.ContainsAnyExceptInRange((byte)'0', (byte)'9') || (digits.Length > 1 && digits[0] == (byte)'0'))
-            {
-                Fail("Invalid or non-canonical string length", start);
-                return null;
-            }
+            if (!IsCanonicalNumber(digits))
+                return Fail("Invalid or non-canonical string length", start);
 
             if (!int.TryParse(digits, CultureInfo.InvariantCulture, out int length))
-            {
-                Fail("String length is too large", start);
-                return null;
-            }
+                return Fail("String length is too large", start);
 
             int bodyStart = start + colon + 1;
+
+            // Compare against the remaining bytes rather than computing bodyStart + length, which could overflow.
             if (length > data.Length - bodyStart)
-            {
-                Fail("String extends beyond end of input", bodyStart);
-                return null;
-            }
+                return Fail("String extends beyond end of input", bodyStart);
 
             _pos = bodyStart + length;
-            return length == 0 ? BString.Empty : new BString(new ReadOnlyMemory<byte>(data, bodyStart, length));
+            return Ok(length == 0
+                ? BString.Empty
+                : new BString(new ReadOnlyMemory<byte>(data, bodyStart, length)));
         }
 
-        private BList? ParseList(int depth)
+        // Format: l<value>*e
+        private NodeResult ParseList(int depth)
         {
             if (depth >= maxDepth)
-            {
-                Fail("Maximum nesting depth exceeded", _pos);
-                return null;
-            }
+                return Fail("Maximum nesting depth exceeded", _pos);
 
-            _pos++;
+            _pos++; // skip 'l'
             List<BValue> items = [];
 
             while (true)
             {
-                if ((uint)_pos >= (uint)data.Length)
-                {
-                    Fail("Unterminated list", _pos);
-                    return null;
-                }
+                if (_pos >= data.Length)
+                    return Fail("Unterminated list", _pos);
 
                 if (data[_pos] == End)
                 {
                     _pos++;
-                    return new BList(items);
+                    return Ok(new BList(items));
                 }
 
-                if (ParseValue(depth + 1) is not { } item)
-                    return null;
+                NodeResult item = ParseValue(depth + 1);
+                if (!item.Success)
+                    return item;
 
-                items.Add(item);
+                items.Add(item.Value);
             }
         }
 
-        private BDictionary? ParseDictionary(int depth)
+        // Format: d(<string key><value>)*e
+        private NodeResult ParseDictionary(int depth)
         {
             if (depth >= maxDepth)
-            {
-                Fail("Maximum nesting depth exceeded", _pos);
-                return null;
-            }
+                return Fail("Maximum nesting depth exceeded", _pos);
 
-            _pos++;
+            _pos++; // skip 'd'
             List<KeyValuePair<BString, BValue>> entries = [];
 
             while (true)
             {
-                if ((uint)_pos >= (uint)data.Length)
-                {
-                    Fail("Unterminated dictionary", _pos);
-                    return null;
-                }
+                if (_pos >= data.Length)
+                    return Fail("Unterminated dictionary", _pos);
 
                 if (data[_pos] == End)
                 {
                     _pos++;
-                    return new BDictionary(entries);
+                    return Ok(new BDictionary(entries));
                 }
 
-                if (data[_pos] is < (byte)'0' or > (byte)'9')
-                {
-                    Fail("Dictionary key must be a byte string", _pos);
-                    return null;
-                }
+                // Checked up front so the error names the real problem instead of a generic string-length one.
+                if (!IsDigit(data[_pos]))
+                    return Fail("Dictionary key must be a byte string", _pos);
 
-                if (ParseString() is not { } key)
-                    return null;
+                NodeResult keyResult = ParseString();
+                if (!keyResult.Success)
+                    return keyResult;
 
                 int valueStart = _pos;
-                if (ParseValue(depth + 1) is not { } value)
-                    return null;
+                NodeResult valueResult = ParseValue(depth + 1);
+                if (!valueResult.Success)
+                    return valueResult;
 
-                // Only the ROOT dictionary's "info" entry counts (a nested "info" key elsewhere must not hijack the hash).
+                // ParseString only ever produces a BString, so this cast cannot fail.
+                var key = (BString)keyResult.Value;
+                BValue value = valueResult.Value;
+
+                // Only the ROOT dictionary's "info" entry counts. A nested "info" key elsewhere
+                // must not hijack the info-hash. The first occurrence wins.
                 if (depth == 0 && _infoOffset < 0 && value is BDictionary && key.ValueEquals("info"u8))
                 {
                     _infoOffset = valueStart;
@@ -247,11 +218,16 @@ public static class BencodeReader
             }
         }
 
-        private bool Fail(string message, int offset)
-        {
-            ErrorMessage = message;
-            ErrorOffset = offset;
-            return false;
-        }
+        private static bool IsDigit(byte b) => b is >= (byte)'0' and <= (byte)'9';
+
+        // Non-empty, ASCII digits only, and no leading zero unless the number is exactly "0".
+        private static bool IsCanonicalNumber(ReadOnlySpan<byte> digits) =>
+            !digits.IsEmpty &&
+            !digits.ContainsAnyExceptInRange((byte)'0', (byte)'9') &&
+            (digits[0] != (byte)'0' || digits.Length == 1);
+
+        private static NodeResult Ok(BValue value) => new(true, value, null, 0);
+
+        private static NodeResult Fail(string message, int offset) => new(false, null, message, offset);
     }
 }

@@ -1,3 +1,6 @@
 namespace Arivi.Bencode;
 
-public abstract class BValue;
+public abstract class BValue
+{
+    internal BValue() { }
+}

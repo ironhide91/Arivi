@@ -1,12 +1,9 @@
-using Arivi.Bencode.BObject;
-using Arivi.Bencode.Read;
-using Arivi.Engine.Torrent;
 using System;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 
-namespace Arivi.Engine.Bencode;
+namespace Arivi.Bencode;
 
 // Minimal fix for the legacy engine: drops the shared (non thread-safe) SHA1Managed instance,
 // the dead StringBuilder, and the MemoryPool rent for a 20 byte hash.
