@@ -1,7 +1,7 @@
 using System;
 using System.Buffers.Binary;
 
-namespace FlyingRaijin.Engine.MetaInfo;
+namespace Arivi.MetaInfo;
 
 /// <summary>
 /// The 20-byte SHA-1 identity of a torrent: the hash of the exact bencoded bytes of the
@@ -14,6 +14,19 @@ public readonly struct InfoHash : IEquatable<InfoHash>
     private readonly byte[] _bytes;
 
     internal InfoHash(byte[] sha1) => _bytes = sha1;
+
+    /// <summary>Copies a 20-byte SHA-1 into an <see cref="InfoHash"/>. False if the length is wrong.</summary>
+    public static bool TryCreate(ReadOnlySpan<byte> sha1, out InfoHash infoHash)
+    {
+        if (sha1.Length != Length)
+        {
+            infoHash = default;
+            return false;
+        }
+
+        infoHash = new InfoHash(sha1.ToArray());
+        return true;
+    }
 
     /// <summary>The raw hash. Empty for a default(InfoHash).</summary>
     public ReadOnlyMemory<byte> Bytes => _bytes;

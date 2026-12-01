@@ -1,6 +1,6 @@
 using System;
 
-namespace FlyingRaijin.Engine.MetaInfo;
+namespace Arivi.MetaInfo;
 
 /// <summary>
 /// The per-piece SHA-1 hashes from the "pieces" field. Wraps the original concatenated buffer

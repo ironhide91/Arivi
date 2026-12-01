@@ -1,0 +1,1509 @@
+diff --git a/Arivi.Tests/Arivi.Tests.csproj b/Arivi.Tests/Arivi.Tests.csproj
+new file mode 100644
+index 0000000..b6b981a
+--- /dev/null
++++ b/Arivi.Tests/Arivi.Tests.csproj
+@@ -0,0 +1,18 @@
++<Project Sdk="Microsoft.NET.Sdk">
++
++  <PropertyGroup>
++    <IsPackable>false</IsPackable>
++    <IsTestProject>true</IsTestProject>
++  </PropertyGroup>
++
++  <ItemGroup>
++    <PackageReference Include="Microsoft.NET.Test.Sdk" />
++    <PackageReference Include="xunit" />
++    <PackageReference Include="xunit.runner.visualstudio" />
++  </ItemGroup>
++
++  <ItemGroup>
++    <ProjectReference Include="..\Arivi\Arivi.csproj" />
++  </ItemGroup>
++
++</Project>
+diff --git a/Arivi.Tests/Bencode/BencodeReaderHardeningTests.cs b/Arivi.Tests/Bencode/BencodeReaderHardeningTests.cs
+new file mode 100644
+index 0000000..b951d46
+--- /dev/null
++++ b/Arivi.Tests/Bencode/BencodeReaderHardeningTests.cs
+@@ -0,0 +1,84 @@
++using System.Text;
++using Arivi.Bencode;
++using Xunit;
++
++namespace Arivi.Tests.Bencode;
++
++public class BencodeReaderHardeningTests
++{
++    private static byte[] Ascii(string s) => Encoding.ASCII.GetBytes(s);
++
++    [Fact]
++    public void RejectsExcessiveNestingWithoutStackOverflow()
++    {
++        ParseResult result = BencodeReader.Parse(Ascii(new string('l', 100_000)));
++
++        Assert.False(result.Success);
++        Assert.Contains("depth", result.Message);
++    }
++
++    [Fact]
++    public void AcceptsNestingUpToTheLimitAndRejectsOneMore()
++    {
++        string atLimit = new string('l', BencodeReader.DefaultMaxDepth) + "i1e" + new string('e', BencodeReader.DefaultMaxDepth);
++        string overLimit = new string('l', BencodeReader.DefaultMaxDepth + 1) + "i1e" + new string('e', BencodeReader.DefaultMaxDepth + 1);
++
++        Assert.True(BencodeReader.Parse(Ascii(atLimit)).Success);
++        Assert.False(BencodeReader.Parse(Ascii(overLimit)).Success);
++    }
++
++    [Fact]
++    public void OnlyTheRootInfoKeyIsHashed()
++    {
++        ParseResult result = BencodeReader.Parse(Ascii("d4:metad4:infod1:ai1eee4:infod1:bi2eee"));
++
++        Assert.True(result.Success);
++        Assert.Equal("d1:bi2ee", Encoding.ASCII.GetString(result.Document.GetEncodedInfoDictionary().Span));
++    }
++
++    [Fact]
++    public void LongBinaryStringsRoundTripByteForByte()
++    {
++        byte[] payload = new byte[64];
++        for (int i = 0; i < payload.Length; i++)
++            payload[i] = (byte)(255 - i);
++
++        byte[] input = [.. Ascii("64:"), .. payload];
++        ParseResult result = BencodeReader.Parse(input);
++
++        Assert.True(result.Success);
++        Assert.Equal(payload, ((BString)result.Document.Root).Bytes.ToArray());
++    }
++
++    [Theory]
++    [InlineData("2147483648:a")]       // length overflows int
++    [InlineData("99999999999:a")]      // too many digits
++    [InlineData("5:abc")]              // declared length exceeds input
++    [InlineData("i9223372036854775808e")]
++    [InlineData("i--1e")]
++    [InlineData("i-0e")]               // negative zero is non-canonical
++    [InlineData("i01e")]               // leading zero
++    [InlineData("ie")]
++    [InlineData("di1e1:ae")]           // non-string key
++    [InlineData("i1ei2e")]             // trailing data after the root value
++    [InlineData("")]                   // empty input
++    public void RejectsHostileInputWithAMessage(string text)
++    {
++        ParseResult result = BencodeReader.Parse(Ascii(text));
++
++        Assert.False(result.Success);
++        Assert.False(string.IsNullOrEmpty(result.Message));
++    }
++
++    [Fact]
++    public void TypedAndSpanLookupsWork()
++    {
++        var root = (BDictionary)BencodeReader.Parse(Ascii("d6:lengthi42e4:name3:abce")).Document.Root;
++
++        Assert.True(root.TryGetValue<BInteger>("length", out var length));
++        Assert.Equal(42, length.Value);
++        Assert.False(root.TryGetValue<BInteger>("name", out _)); // wrong type
++        Assert.True(root.TryGetValue("name"u8, out _));
++        Assert.False(root.TryGetValue((string)null, out _));             // null key is "not found", not a throw
++    }
++}
+diff --git a/Arivi.Tests/MetaInfo/TorrentReaderTests.cs b/Arivi.Tests/MetaInfo/TorrentReaderTests.cs
+new file mode 100644
+index 0000000..0275c32
+--- /dev/null
++++ b/Arivi.Tests/MetaInfo/TorrentReaderTests.cs
+@@ -0,0 +1,173 @@
++using System;
++using System.Security.Cryptography;
++using Arivi.Bencode;
++using Arivi.MetaInfo;
++using Xunit;
++using static Arivi.Tests.Support.BencodeBuilder;
++
++namespace Arivi.Tests.MetaInfo;
++
++public class TorrentReaderTests
++{
++    private static bool TryRead(byte[] torrentBytes, out Torrent torrent, out string error)
++    {
++        ParseResult parsed = BencodeReader.Parse(torrentBytes);
++        if (!parsed.Success)
++        {
++            torrent = null;
++            error = "parse: " + parsed.Message;
++            return false;
++        }
++
++        return TorrentReader.TryRead(parsed.Document, out torrent, out error);
++    }
++
++    private static Torrent ReadOrFail(byte[] torrentBytes)
++    {
++        Assert.True(TryRead(torrentBytes, out Torrent torrent, out string error), error);
++        return torrent;
++    }
++
++    // Wraps an info dictionary into a minimal torrent.
++    private static byte[] WithInfo(byte[] info) => Dict(("info", info));
++
++    private static byte[] SingleFileInfo(long length = 100, string name = "a.bin", long pieceLength = 32, int pieceCount = 4) =>
++        Dict(("length", Int(length)), ("name", Str(name)), ("piece length", Int(pieceLength)), ("pieces", Str(Pieces(pieceCount))));
++
++    private static byte[] MultiFileInfo(byte[] files, string name = "root", int pieceCount = 1) =>
++        Dict(("files", files), ("name", Str(name)), ("piece length", Int(32)), ("pieces", Str(Pieces(pieceCount))));
++
++    private static byte[] FileEntry(long length, params string[] path) =>
++        Dict(("length", Int(length)), ("path", List(Array.ConvertAll(path, Str))));
++
++    [Fact]
++    public void ReadsASingleFileTorrent()
++    {
++        byte[] info = SingleFileInfo();
++        byte[] bytes = Dict(
++            ("announce", Str("http://t/a")),
++            ("comment", Str("hi")),
++            ("creation date", Int(1_700_000_000)),
++            ("announce-list", List(List(Str("http://t/a"), Str("http://t/b")), List(Int(5)), List(Str("udp://x")))),
++            ("info", info));
++
++        Torrent torrent = ReadOrFail(bytes);
++
++        Assert.True(torrent.IsSingleFile);
++        Assert.Equal(100, torrent.TotalLength);
++        Assert.Equal(32, torrent.PieceLength);
++        Assert.Equal(4, torrent.PieceCount);
++        Assert.Equal("a.bin", torrent.Name);
++        Assert.Equal("http://t/a", torrent.AnnounceUrl);
++        Assert.Equal("hi", torrent.Comment);
++        Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(1_700_000_000), torrent.CreationDate);
++
++        TorrentFile file = Assert.Single(torrent.Files);
++        Assert.Equal("a.bin", file.Path);
++        Assert.Equal(0, file.FirstPiece);
++        Assert.Equal(3, file.LastPiece);
++
++        // A malformed tier is skipped, the good ones survive.
++        Assert.Equal(2, torrent.TrackerTiers.Count);
++        Assert.Equal(2, torrent.TrackerTiers[0].Count);
++        Assert.Equal("udp://x", torrent.TrackerTiers[1][0]);
++    }
++
++    [Fact]
++    public void InfoHashIsTheSha1OfTheOriginalInfoBytes()
++    {
++        byte[] info = SingleFileInfo();
++
++        Torrent torrent = ReadOrFail(WithInfo(info));
++
++        Assert.True(torrent.InfoHash.Bytes.Span.SequenceEqual(SHA1.HashData(info)));
++        Assert.Equal(40, torrent.InfoHash.ToHexString().Length);
++    }
++
++    [Fact]
++    public void LastPieceIsShorterAndOutOfRangeIndexesHaveNoSize()
++    {
++        Torrent torrent = ReadOrFail(WithInfo(SingleFileInfo()));
++
++        Assert.Equal(32, torrent.GetPieceSize(0));
++        Assert.Equal(4, torrent.GetPieceSize(3));
++        Assert.Equal(0, torrent.GetPieceSize(4));
++        Assert.Equal(0, torrent.GetPieceSize(-1));
++    }
++
++    [Fact]
++    public void PieceHashesMatchByIndex()
++    {
++        Torrent torrent = ReadOrFail(WithInfo(SingleFileInfo()));
++
++        Assert.True(torrent.Pieces.Matches(2, SHA1.HashData(Ascii("p2"))));
++        Assert.False(torrent.Pieces.Matches(2, SHA1.HashData(Ascii("p3"))));
++        Assert.False(torrent.Pieces.Matches(99, new byte[20]));   // out of range is false, not a throw
++    }
++
++    [Fact]
++    public void MultiFileTorrentGetsOffsetsAndPieceRanges()
++    {
++        // 30 + 0 + 40 = 70 bytes at piece length 32 = 3 pieces, with an empty file in the middle.
++        byte[] files = List(FileEntry(30, "d", "one"), FileEntry(0, "empty"), FileEntry(40, "d", "two"));
++        byte[] info = Dict(("files", files), ("name", Str("root")), ("piece length", Int(32)),
++            ("pieces", Str(Pieces(3))), ("private", Int(1)));
++
++        Torrent torrent = ReadOrFail(WithInfo(info));
++
++        Assert.False(torrent.IsSingleFile);
++        Assert.True(torrent.IsPrivate);
++        Assert.Equal(70, torrent.TotalLength);
++        Assert.Equal(3, torrent.Files.Count);
++
++        Assert.Equal("d/one", torrent.Files[0].Path);
++        Assert.Equal(0, torrent.Files[0].FirstPiece);
++        Assert.Equal(0, torrent.Files[0].LastPiece);
++
++        // An empty file has an empty piece range: LastPiece is one below FirstPiece.
++        Assert.Equal(30, torrent.Files[1].Offset);
++        Assert.Equal(torrent.Files[1].FirstPiece - 1, torrent.Files[1].LastPiece);
++
++        Assert.Equal(30, torrent.Files[2].Offset);
++        Assert.Equal(0, torrent.Files[2].FirstPiece);
++        Assert.Equal(2, torrent.Files[2].LastPiece);
++    }
++
++    [Fact]
++    public void AbsentOptionalFieldsAreEmptyNotNull()
++    {
++        Torrent torrent = ReadOrFail(WithInfo(SingleFileInfo()));
++
++        Assert.Equal(string.Empty, torrent.AnnounceUrl);
++        Assert.Null(torrent.CreationDate);
++        Assert.Empty(torrent.TrackerTiers);
++        Assert.False(torrent.IsPrivate);
++    }
++
++    public static TheoryData<string, byte[]> InvalidTorrents() => new()
++    {
++        { "wrong piece count", WithInfo(SingleFileInfo(pieceCount: 3)) },
++        { "pieces not a multiple of 20", WithInfo(Dict(("length", Int(10)), ("name", Str("a")), ("piece length", Int(32)), ("pieces", Str(new byte[19])))) },
++        { "zero piece length", WithInfo(SingleFileInfo(pieceLength: 0, pieceCount: 1)) },
++        { "negative length", WithInfo(SingleFileInfo(length: -1, pieceCount: 1)) },
++        { "zero total length", WithInfo(SingleFileInfo(length: 0, pieceCount: 1)) },
++        { "missing info", Dict(("announce", Str("x"))) },
++        { "info is not a dictionary", Dict(("info", Int(3))) },
++        { "root is not a dictionary", List(Int(1)) },
++        { "empty files list", WithInfo(MultiFileInfo(List())) },
++        { "name is '..'", WithInfo(SingleFileInfo(name: "..", pieceCount: 4)) },
++        { "path traversal", WithInfo(MultiFileInfo(List(FileEntry(10, "..", "etc")))) },
++        { "path component with a separator", WithInfo(MultiFileInfo(List(FileEntry(10, "a/b")))) },
++        { "total length overflows", WithInfo(MultiFileInfo(List(FileEntry(long.MaxValue, "a"), FileEntry(1, "b")))) },
++        { "length has the wrong type", WithInfo(Dict(("length", Str("10")), ("name", Str("a")), ("piece length", Int(32)), ("pieces", Str(Pieces(1))))) },
++    };
++
++    [Theory]
++    [MemberData(nameof(InvalidTorrents))]
++    public void InvalidTorrentsFailCleanlyWithAMessage(string reason, byte[] bytes)
++    {
++        Assert.False(TryRead(bytes, out Torrent torrent, out string error), reason);
++        Assert.Null(torrent);
++        Assert.False(string.IsNullOrEmpty(error));
++    }
++}
+diff --git a/Arivi.Tests/Support/BencodeBuilder.cs b/Arivi.Tests/Support/BencodeBuilder.cs
+new file mode 100644
+index 0000000..7ed4547
+--- /dev/null
++++ b/Arivi.Tests/Support/BencodeBuilder.cs
+@@ -0,0 +1,28 @@
++using System;
++using System.Linq;
++using System.Security.Cryptography;
++using System.Text;
++
++namespace Arivi.Tests.Support;
++
++/// <summary>Tiny bencode writer so tests can build torrents without depending on the code under test.</summary>
++internal static class BencodeBuilder
++{
++    public static byte[] Ascii(string s) => Encoding.ASCII.GetBytes(s);
++    public static byte[] Str(byte[] bytes) => [.. Ascii($"{bytes.Length}:"), .. bytes];
++    public static byte[] Str(string s) => Str(Ascii(s));
++    public static byte[] Int(long value) => Ascii($"i{value}e");
++    public static byte[] List(params byte[][] items) => [.. Ascii("l"), .. items.SelectMany(i => i), .. Ascii("e")];
++
++    /// <summary>Keys are sorted by ordinal byte order, as bencode requires.</summary>
++    public static byte[] Dict(params (string Key, byte[] Value)[] items) =>
++    [
++        .. Ascii("d"),
++        .. items.OrderBy(i => i.Key, StringComparer.Ordinal).SelectMany(i => Str(i.Key).Concat(i.Value)),
++        .. Ascii("e"),
++    ];
++
++    /// <summary>Piece hashes: SHA-1 of "p0", "p1", ... so a test can recompute any of them.</summary>
++    public static byte[] Pieces(int count) =>
++        Enumerable.Range(0, count).SelectMany(i => SHA1.HashData(Ascii("p" + i))).ToArray();
++}
+diff --git a/Arivi.Tests/Support/Segments.cs b/Arivi.Tests/Support/Segments.cs
+new file mode 100644
+index 0000000..9a6a274
+--- /dev/null
++++ b/Arivi.Tests/Support/Segments.cs
+@@ -0,0 +1,38 @@
++using System;
++using System.Buffers;
++
++namespace Arivi.Tests.Support;
++
++/// <summary>Builds multi-segment sequences, which is what a PipeReader hands the decoder when data arrives in pieces.</summary>
++internal static class Segments
++{
++    public static ReadOnlySequence<byte> Split(byte[] data, int chunkSize)
++    {
++        if (data.Length == 0)
++            return ReadOnlySequence<byte>.Empty;
++
++        Segment first = null, last = null;
++        for (int i = 0; i < data.Length; i += chunkSize)
++        {
++            var part = data.AsMemory(i, Math.Min(chunkSize, data.Length - i));
++            if (first is null)
++                first = last = new Segment(part);
++            else
++                last = last.Append(part);
++        }
++
++        return new ReadOnlySequence<byte>(first, 0, last, last.Memory.Length);
++    }
++
++    private sealed class Segment : ReadOnlySequenceSegment<byte>
++    {
++        public Segment(ReadOnlyMemory<byte> memory) => Memory = memory;
++
++        public Segment Append(ReadOnlyMemory<byte> memory)
++        {
++            var next = new Segment(memory) { RunningIndex = RunningIndex + Memory.Length };
++            Next = next;
++            return next;
++        }
++    }
++}
+diff --git a/Arivi.Tests/Wire/HandshakeTests.cs b/Arivi.Tests/Wire/HandshakeTests.cs
+new file mode 100644
+index 0000000..7c9e4da
+--- /dev/null
++++ b/Arivi.Tests/Wire/HandshakeTests.cs
+@@ -0,0 +1,91 @@
++using System;
++using System.Buffers;
++using System.Linq;
++using System.Text;
++using Arivi.MetaInfo;
++using Arivi.Tests.Support;
++using Arivi.Wire;
++using Xunit;
++
++namespace Arivi.Tests.Wire;
++
++public class HandshakeTests
++{
++    private static Handshake Sample()
++    {
++        Assert.True(InfoHash.TryCreate(Enumerable.Range(1, 20).Select(i => (byte)i).ToArray(), out InfoHash infoHash));
++        return new Handshake(
++            Handshake.ExtensionProtocolBit | Handshake.DhtBit,
++            infoHash,
++            Enumerable.Repeat((byte)0xAB, 20).ToArray());
++    }
++
++    private static byte[] Encode(Handshake handshake)
++    {
++        byte[] bytes = new byte[Handshake.Length];
++        Assert.True(WireCodec.TryEncodeHandshake(handshake, bytes, out int written));
++        Assert.Equal(Handshake.Length, written);
++        return bytes;
++    }
++
++    [Fact]
++    public void ReservedBitsLandInTheDocumentedBytes()
++    {
++        byte[] wire = Encode(Sample());
++
++        Assert.Equal(19, wire[0]);
++        Assert.Equal("BitTorrent protocol", Encoding.ASCII.GetString(wire, 1, 19));
++        Assert.Equal(0x10, wire[20 + 5]);   // BEP 10 extension protocol: reserved byte 5
++        Assert.Equal(0x01, wire[20 + 7]);   // BEP 5 DHT: reserved byte 7
++    }
++
++    [Theory]
++    [InlineData(1)]
++    [InlineData(13)]
++    [InlineData(68)]
++    public void RoundTripsAtAnyChunkSize(int chunk)
++    {
++        Handshake expected = Sample();
++        ReadOnlySequence<byte> buffer = Segments.Split(Encode(expected), chunk);
++
++        Assert.Equal(DecodeStatus.Decoded, WireCodec.TryDecodeHandshake(ref buffer, out Handshake actual, out _));
++        Assert.True(buffer.IsEmpty);
++        Assert.True(actual.InfoHash == expected.InfoHash);
++        Assert.True(actual.PeerId.Span.SequenceEqual(expected.PeerId.Span));
++        Assert.True(actual.SupportsExtensionProtocol);
++        Assert.True(actual.SupportsDht);
++        Assert.False(actual.SupportsFastExtension);
++    }
++
++    [Fact]
++    public void EveryStrictPrefixNeedsMoreData()
++    {
++        byte[] wire = Encode(Sample());
++
++        for (int cut = 1; cut < wire.Length; cut++)
++        {
++            ReadOnlySequence<byte> buffer = Segments.Split(wire[..cut], 5);
++            Assert.Equal(DecodeStatus.NeedMoreData, WireCodec.TryDecodeHandshake(ref buffer, out _, out _));
++        }
++    }
++
++    [Fact]
++    public void GarbageIsRejectedAsSoonAsItArrives()
++    {
++        var firstByteWrong = new ReadOnlySequence<byte>(new byte[] { 0x47 });
++        var nameWrong = new ReadOnlySequence<byte>(Encoding.ASCII.GetBytes("\u0013BitTorrent protocoX"));
++
++        Assert.Equal(DecodeStatus.Error, WireCodec.TryDecodeHandshake(ref firstByteWrong, out _, out _));
++        Assert.Equal(DecodeStatus.Error, WireCodec.TryDecodeHandshake(ref nameWrong, out _, out _));
++    }
++
++    [Fact]
++    public void EncodingRejectsBadLengthsWithoutThrowing()
++    {
++        Handshake good = Sample();
++
++        Assert.False(WireCodec.TryEncodeHandshake(good with { PeerId = new byte[19] }, new byte[68], out _));
++        Assert.False(WireCodec.TryEncodeHandshake(good with { InfoHash = default }, new byte[68], out _));
++        Assert.False(WireCodec.TryEncodeHandshake(good, new byte[67], out _));
++    }
++}
+diff --git a/Arivi.Tests/Wire/WireCodecTests.cs b/Arivi.Tests/Wire/WireCodecTests.cs
+new file mode 100644
+index 0000000..f30350e
+--- /dev/null
++++ b/Arivi.Tests/Wire/WireCodecTests.cs
+@@ -0,0 +1,174 @@
++using System;
++using System.Buffers;
++using System.Collections.Generic;
++using System.Linq;
++using Arivi.Tests.Support;
++using Arivi.Wire;
++using Xunit;
++
++namespace Arivi.Tests.Wire;
++
++public class WireCodecTests
++{
++    private static readonly byte[] Block = Enumerable.Range(0, 300).Select(i => (byte)i).ToArray();
++
++    private static readonly WireMessage[] Samples =
++    [
++        WireMessage.KeepAlive, WireMessage.Choke, WireMessage.Unchoke, WireMessage.Interested, WireMessage.NotInterested,
++        WireMessage.Have(12345),
++        WireMessage.Bitfield(new byte[] { 0xFF, 0x80, 0x01 }),
++        WireMessage.Bitfield(Array.Empty<byte>()),
++        WireMessage.Request(7, 16384, 16384),
++        WireMessage.Cancel(7, 0, 16384),
++        WireMessage.Piece(3, 32768, Block),
++        WireMessage.Port(6881),
++    ];
++
++    // xunit cannot serialize WireMessage, so theories get an index into Samples.
++    public static IEnumerable<object[]> SampleIndexes() => Enumerable.Range(0, Samples.Length).Select(i => new object[] { i });
++
++    private static byte[] Encode(in WireMessage message)
++    {
++        byte[] bytes = new byte[WireCodec.GetEncodedLength(message)];
++        Assert.True(WireCodec.TryEncode(message, bytes, out int written));
++        Assert.Equal(bytes.Length, written);
++        return bytes;
++    }
++
++    [Theory]
++    [MemberData(nameof(SampleIndexes))]
++    public void RoundTripsAtEveryChunkSize(int sampleIndex)
++    {
++        WireMessage expected = Samples[sampleIndex];
++        byte[] wire = Encode(expected);
++
++        foreach (int chunk in new[] { 1, 2, 3, 5, 7, 4096 })
++        {
++            ReadOnlySequence<byte> buffer = Segments.Split(wire, chunk);
++
++            Assert.Equal(DecodeStatus.Decoded, WireCodec.TryDecode(ref buffer, out WireMessage actual, out string error));
++            Assert.Null(error);
++            Assert.True(buffer.IsEmpty);
++            Assert.Equal(expected.Kind, actual.Kind);
++            Assert.Equal(expected.Index, actual.Index);
++            Assert.Equal(expected.Begin, actual.Begin);
++            Assert.Equal(expected.Length, actual.Length);
++            Assert.True(expected.Payload.Span.SequenceEqual(actual.Payload.Span));
++        }
++    }
++
++    [Theory]
++    [MemberData(nameof(SampleIndexes))]
++    public void EveryStrictPrefixNeedsMoreDataAndLeavesTheBufferUntouched(int sampleIndex)
++    {
++        byte[] wire = Encode(Samples[sampleIndex]);
++
++        for (int cut = 0; cut < wire.Length; cut++)
++        {
++            ReadOnlySequence<byte> buffer = Segments.Split(wire[..cut], 3);
++            long before = buffer.Length;
++
++            Assert.Equal(DecodeStatus.NeedMoreData, WireCodec.TryDecode(ref buffer, out _, out _));
++            Assert.Equal(before, buffer.Length);
++        }
++    }
++
++    [Fact]
++    public void ConsecutiveMessagesAreConsumedOneAtATime()
++    {
++        ReadOnlySequence<byte> buffer = Segments.Split(Samples.SelectMany(m => Encode(m)).ToArray(), 5);
++
++        int decoded = 0;
++        while (WireCodec.TryDecode(ref buffer, out _, out _) == DecodeStatus.Decoded)
++            decoded++;
++
++        Assert.Equal(Samples.Length, decoded);
++        Assert.True(buffer.IsEmpty);
++    }
++
++    [Fact]
++    public void OversizedLengthIsRejectedBeforeTheBodyArrives()
++    {
++        var buffer = new ReadOnlySequence<byte>(new byte[] { 0xFF, 0xFF, 0xFF, 0xFF, 1 });
++
++        Assert.Equal(DecodeStatus.Error, WireCodec.TryDecode(ref buffer, out _, out string error));
++        Assert.False(string.IsNullOrEmpty(error));
++    }
++
++    [Theory]
++    [InlineData(new byte[] { 0, 0, 0, 2, 0, 9 })]            // Choke with a payload
++    [InlineData(new byte[] { 0, 0, 0, 5, 4, 0x80, 0, 0, 0 })] // Have index above int.MaxValue
++    [InlineData(new byte[] { 0, 0, 0, 5, 6, 0, 0, 0, 1 })]    // Request too short
++    [InlineData(new byte[] { 0, 0, 0, 3, 7, 0, 0 })]          // Piece shorter than its header
++    [InlineData(new byte[] { 0, 0, 0, 2, 9, 0 })]             // Port with one byte
++    public void MalformedMessagesAreRejected(byte[] wire)
++    {
++        var buffer = new ReadOnlySequence<byte>(wire);
++
++        Assert.Equal(DecodeStatus.Error, WireCodec.TryDecode(ref buffer, out _, out string error));
++        Assert.False(string.IsNullOrEmpty(error));
++    }
++
++    [Fact]
++    public void UnknownMessageIdsAreSurfacedSoExtensionsCanBeIgnored()
++    {
++        var buffer = new ReadOnlySequence<byte>(new byte[] { 0, 0, 0, 3, 20, 7, 8 });
++
++        Assert.Equal(DecodeStatus.Decoded, WireCodec.TryDecode(ref buffer, out WireMessage message, out _));
++        Assert.Equal(MessageKind.Unknown, message.Kind);
++        Assert.Equal(20, message.Index);
++        Assert.Equal(2, message.Payload.Length);
++    }
++
++    [Fact]
++    public void UnencodableMessagesAreRefusedNotThrown()
++    {
++        Assert.False(WireCodec.TryEncode(WireMessage.Have(-1), new byte[64], out _));
++        Assert.False(WireCodec.TryEncode(WireMessage.Have(1), new byte[3], out _));   // destination too small
++        Assert.False(WireCodec.TryEncode(new WireMessage(MessageKind.Port, 70000), new byte[64], out _));
++        Assert.Equal(-1, WireCodec.GetEncodedLength(new WireMessage(MessageKind.Unknown)));
++    }
++
++    [Fact]
++    public void TryWriteAppendsToAnyBufferWriter()
++    {
++        var writer = new ArrayBufferWriter<byte>();
++
++        Assert.True(WireCodec.TryWrite(writer, WireMessage.Request(1, 2, 3)));
++        Assert.True(WireCodec.TryWrite(writer, WireMessage.Choke));
++        Assert.False(WireCodec.TryWrite(writer, WireMessage.Have(-5)));   // nothing is written for a bad message
++
++        Assert.Equal(17 + 5, writer.WrittenCount);
++    }
++
++    [Fact]
++    public void RandomBytesNeverThrowAndAlwaysMakeProgress()
++    {
++        var random = new Random(12345);
++
++        for (int iteration = 0; iteration < 20_000; iteration++)
++        {
++            byte[] data = new byte[random.Next(0, 200)];
++            random.NextBytes(data);
++            if (iteration % 3 == 0 && data.Length >= 4)
++            {
++                // Bias towards plausible length prefixes so the body decoders are exercised too.
++                data[0] = data[1] = data[2] = 0;
++                data[3] = (byte)Math.Min(data.Length - 4, random.Next(0, 20));
++            }
++
++            ReadOnlySequence<byte> buffer = Segments.Split(data, random.Next(1, 9));
++            for (int guard = 0; guard < 1000; guard++)
++            {
++                long before = buffer.Length;
++                if (WireCodec.TryDecode(ref buffer, out _, out _, maxMessageLength: 1 << 16) != DecodeStatus.Decoded)
++                    break;
++
++                Assert.True(buffer.Length < before, "a decoded message must consume bytes");
++            }
++
++            ReadOnlySequence<byte> handshakeBuffer = Segments.Split(data, random.Next(1, 9));
++            WireCodec.TryDecodeHandshake(ref handshakeBuffer, out _, out _);
++        }
++    }
++}
+diff --git a/Arivi.slnx b/Arivi.slnx
+index 4dd47fa..5526183 100644
+--- a/Arivi.slnx
++++ b/Arivi.slnx
+@@ -1,3 +1,4 @@
+ <Solution>
+   <Project Path="Arivi/Arivi.csproj" />
++  <Project Path="Arivi.Tests/Arivi.Tests.csproj" />
+ </Solution>
+diff --git a/Arivi/Arivi.csproj b/Arivi/Arivi.csproj
+index da9330f..61718a1 100644
+--- a/Arivi/Arivi.csproj
++++ b/Arivi/Arivi.csproj
+@@ -1,7 +1,3 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+-  <PropertyGroup>
+-    <TargetFramework>net11.0</TargetFramework>
+-    <ImplicitUsings>disable</ImplicitUsings>
+-    <Nullable>disable</Nullable>
+-  </PropertyGroup>
++
+ </Project>
+diff --git a/Arivi/Bencode/BDictionary.cs b/Arivi/Bencode/BDictionary.cs
+index 8132e82..56f6849 100644
+--- a/Arivi/Bencode/BDictionary.cs
++++ b/Arivi/Bencode/BDictionary.cs
+@@ -46,7 +46,7 @@ public sealed class BDictionary : BValue, IReadOnlyCollection<KeyValuePair<BStri
+ 
+         int length = Encoding.UTF8.GetByteCount(key);
+ 
+-        byte[]? rented = null;
++        byte[] rented = null;
+         Span<byte> buffer = length <= StackKeyBytes
+             ? stackalloc byte[StackKeyBytes]
+             : (rented = ArrayPool<byte>.Shared.Rent(length));
+diff --git a/Arivi/Bencode/BencodeEngine.cs b/Arivi/Bencode/BencodeEngine.cs
+deleted file mode 100644
+index b5df918..0000000
+--- a/Arivi/Bencode/BencodeEngine.cs
++++ /dev/null
+@@ -1,37 +0,0 @@
+-using System;
+-using System.IO;
+-using System.Runtime.CompilerServices;
+-using System.Security.Cryptography;
+-
+-namespace Arivi.Bencode;
+-
+-// Minimal fix for the legacy engine: drops the shared (non thread-safe) SHA1Managed instance,
+-// the dead StringBuilder, and the MemoryPool rent for a 20 byte hash.
+-internal static class BencodeEngine
+-{
+-    internal static ParseResult<BDictionary> Parse(ReadOnlySpan<byte> data) =>
+-        BencodeParser.Parse<BDictionary>(data);
+-
+-    internal static ParseResult<BDictionary> Parse(string filePath) =>
+-        BencodeParser.Parse<BDictionary>(File.ReadAllBytes(filePath));
+-
+-    internal static MetaData ReadMetaData(ReadOnlySpan<byte> data, ParseResult<BDictionary> result) =>
+-        new(result.BObject, GenerateInfoHash(result, data));
+-
+-    internal static MetaData ParseAndReadMetaData(ReadOnlySpan<byte> data) =>
+-        ReadMetaData(data, Parse(data));
+-
+-    private static InfoHash GenerateInfoHash(ParseResult result, ReadOnlySpan<byte> bytes)
+-    {
+-        if (result.Error != ErrorType.None || result.InfoBeginIndex < 0 || result.InfoEndIndex < result.InfoBeginIndex)
+-            return null;
+-
+-        // SHA1.HashData is stateless and thread-safe (the shared SHA1Managed instance was not, and Akka actors run concurrently).
+-        byte[] hash = SHA1.HashData(bytes.Slice(result.InfoBeginIndex, result.InfoEndIndex - result.InfoBeginIndex + 1));
+-        return new InfoHash(hash);
+-    }
+-
+-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+-    internal static void GenerateHash(ReadOnlySpan<byte> source, Span<byte> destination) =>
+-        SHA1.HashData(source, destination);
+-}
+diff --git a/Arivi/Bencode/BencodeReaderHardeningTests.cs b/Arivi/Bencode/BencodeReaderHardeningTests.cs
+deleted file mode 100644
+index 8264b3f..0000000
+--- a/Arivi/Bencode/BencodeReaderHardeningTests.cs
++++ /dev/null
+@@ -1,62 +0,0 @@
+-using System.Text;
+-using Arivi.Bencode;
+-using Xunit;
+-
+-namespace Arivi.Test.Bencode.Core;
+-
+-public class BencodeReaderHardeningTests
+-{
+-    private static byte[] Ascii(string s) => Encoding.ASCII.GetBytes(s);
+-
+-    [Fact]
+-    public void RejectsExcessiveNestingWithoutStackOverflow()
+-    {
+-        byte[] input = Ascii(new string('l', 100_000));
+-        Assert.False(BencodeReader.TryParse(input, out _, out var error));
+-        Assert.Contains("depth", error.Message);
+-    }
+-
+-    [Fact]
+-    public void AcceptsNestingUpToTheLimit()
+-    {
+-        string input = new string('l', 63) + "i1e" + new string('e', 63);
+-        Assert.True(BencodeReader.TryParse(Ascii(input), out _, out _));
+-    }
+-
+-    [Fact]
+-    public void OnlyTheRootInfoKeyIsHashed()
+-    {
+-        var doc = BencodeReader.Parse(Ascii("d4:metad4:infod1:ai1eee4:infod1:bi2eee"));
+-        Assert.Equal("d1:bi2ee", Encoding.ASCII.GetString(doc.GetEncodedInfoDictionary().Span));
+-    }
+-
+-    [Fact]
+-    public void LongBinaryStringsRoundTripByteForByte()
+-    {
+-        byte[] payload = new byte[64];
+-        for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(255 - i);
+-        byte[] input = [.. Ascii("64:"), .. payload];
+-        Assert.Equal(payload, ((BString)BencodeReader.Parse(input).Root).Bytes.ToArray());
+-    }
+-
+-    [Theory]
+-    [InlineData("2147483648:a")]       // length overflows int
+-    [InlineData("99999999999:a")]      // too many digits
+-    [InlineData("5:abc")]              // declared length exceeds input
+-    [InlineData("i9223372036854775808e")]
+-    [InlineData("i--1e")]
+-    [InlineData("ie")]
+-    [InlineData("di1e1:ae")]           // non-string key
+-    public void RejectsHostileInput(string text) =>
+-        Assert.False(BencodeReader.TryParse(Ascii(text), out _, out _));
+-
+-    [Fact]
+-    public void TypedAndSpanLookupsWork()
+-    {
+-        var root = (BDictionary)BencodeReader.Parse(Ascii("d6:lengthi42e4:name3:abce")).Root;
+-        Assert.True(root.TryGetValue<BInteger>("length", out var length));
+-        Assert.Equal(42, length.Value);
+-        Assert.False(root.TryGetValue<BInteger>("name", out _)); // wrong type
+-        Assert.True(root.TryGetValue("name"u8, out _));
+-    }
+-}
+diff --git a/Arivi/MetaInfo/BencodeFieldExtensions.cs b/Arivi/MetaInfo/BencodeFieldExtensions.cs
+index 5f17726..a4620da 100644
+--- a/Arivi/MetaInfo/BencodeFieldExtensions.cs
++++ b/Arivi/MetaInfo/BencodeFieldExtensions.cs
+@@ -1,23 +1,10 @@
+ using Arivi.Bencode;
+ 
+-namespace FlyingRaijin.Engine.MetaInfo;
++namespace Arivi.MetaInfo;
+ 
+-/// <summary>Typed, non-throwing field access: a missing key and a wrong-typed value both mean "not there".</summary>
+ internal static class BencodeFieldExtensions
+ {
+-    internal static bool TryGet<T>(this BDictionary dictionary, string key, out T value) where T : BValue
+-    {
+-        if (dictionary.TryGetValue(key, out BValue raw) && raw is T typed)
+-        {
+-            value = typed;
+-            return true;
+-        }
+-
+-        value = null;
+-        return false;
+-    }
+-
+     /// <summary>The UTF-8 string at <paramref name="key"/>, or empty if missing or not a string.</summary>
+     internal static string GetString(this BDictionary dictionary, string key) =>
+-        dictionary.TryGet(key, out BString text) ? text.Utf8String : string.Empty;
++        dictionary.TryGetValue(key, out BString text) ? text.Utf8String : string.Empty;
+ }
+diff --git a/Arivi/MetaInfo/InfoHash.cs b/Arivi/MetaInfo/InfoHash.cs
+index 31a9416..ab36ce5 100644
+--- a/Arivi/MetaInfo/InfoHash.cs
++++ b/Arivi/MetaInfo/InfoHash.cs
+@@ -1,7 +1,7 @@
+ using System;
+ using System.Buffers.Binary;
+ 
+-namespace FlyingRaijin.Engine.MetaInfo;
++namespace Arivi.MetaInfo;
+ 
+ /// <summary>
+ /// The 20-byte SHA-1 identity of a torrent: the hash of the exact bencoded bytes of the
+@@ -15,6 +15,19 @@ public readonly struct InfoHash : IEquatable<InfoHash>
+ 
+     internal InfoHash(byte[] sha1) => _bytes = sha1;
+ 
++    /// <summary>Copies a 20-byte SHA-1 into an <see cref="InfoHash"/>. False if the length is wrong.</summary>
++    public static bool TryCreate(ReadOnlySpan<byte> sha1, out InfoHash infoHash)
++    {
++        if (sha1.Length != Length)
++        {
++            infoHash = default;
++            return false;
++        }
++
++        infoHash = new InfoHash(sha1.ToArray());
++        return true;
++    }
++
+     /// <summary>The raw hash. Empty for a default(InfoHash).</summary>
+     public ReadOnlyMemory<byte> Bytes => _bytes;
+ 
+diff --git a/Arivi/MetaInfo/PieceHashes.cs b/Arivi/MetaInfo/PieceHashes.cs
+index 3b00f0b..d51d068 100644
+--- a/Arivi/MetaInfo/PieceHashes.cs
++++ b/Arivi/MetaInfo/PieceHashes.cs
+@@ -1,6 +1,6 @@
+ using System;
+ 
+-namespace FlyingRaijin.Engine.MetaInfo;
++namespace Arivi.MetaInfo;
+ 
+ /// <summary>
+ /// The per-piece SHA-1 hashes from the "pieces" field. Wraps the original concatenated buffer
+diff --git a/Arivi/MetaInfo/Torrent.cs b/Arivi/MetaInfo/Torrent.cs
+index a5d48ef..e3fc975 100644
+--- a/Arivi/MetaInfo/Torrent.cs
++++ b/Arivi/MetaInfo/Torrent.cs
+@@ -1,7 +1,7 @@
+ using System;
+ using System.Collections.Generic;
+ 
+-namespace FlyingRaijin.Engine.MetaInfo;
++namespace Arivi.MetaInfo;
+ 
+ /// <summary>
+ /// A validated, immutable view of a .torrent file (BEP 3). Create it with <see cref="TorrentReader"/>.
+diff --git a/Arivi/MetaInfo/TorrentFile.cs b/Arivi/MetaInfo/TorrentFile.cs
+index db8f1b4..0463922 100644
+--- a/Arivi/MetaInfo/TorrentFile.cs
++++ b/Arivi/MetaInfo/TorrentFile.cs
+@@ -1,4 +1,4 @@
+-namespace FlyingRaijin.Engine.MetaInfo;
++namespace Arivi.MetaInfo;
+ 
+ /// <summary>
+ /// One file inside the torrent's single contiguous byte stream.
+diff --git a/Arivi/MetaInfo/TorrentReader.cs b/Arivi/MetaInfo/TorrentReader.cs
+index d84204b..2b8f53b 100644
+--- a/Arivi/MetaInfo/TorrentReader.cs
++++ b/Arivi/MetaInfo/TorrentReader.cs
+@@ -1,8 +1,8 @@
+ using System;
+ using System.Collections.Generic;
+-using FlyingRaijin.Bencode;
++using Arivi.Bencode;
+ 
+-namespace FlyingRaijin.Engine.MetaInfo;
++namespace Arivi.MetaInfo;
+ 
+ /// <summary>
+ /// Validates a parsed bencode document and turns it into a <see cref="Torrent"/>.
+@@ -24,24 +24,24 @@ public static class TorrentReader
+             return Fail("Root value must be a dictionary", out error);
+ 
+         // HasInfoDictionary means the parser saw a root "info" dictionary, so the info-hash is computable.
+-        if (!document.HasInfoDictionary || !root.TryGet("info", out BDictionary info))
++        if (!document.HasInfoDictionary || !root.TryGetValue("info", out BDictionary info))
+             return Fail("Missing \"info\" dictionary", out error);
+ 
+-        if (!info.TryGet("piece length", out BInteger pieceLengthValue) || pieceLengthValue.Value is <= 0 or > int.MaxValue)
++        if (!info.TryGetValue("piece length", out BInteger pieceLengthValue) || pieceLengthValue.Value is <= 0 or > int.MaxValue)
+             return Fail("Missing or invalid \"piece length\"", out error);
+         int pieceLength = (int)pieceLengthValue.Value;
+ 
+-        if (!info.TryGet("pieces", out BString pieces) ||
++        if (!info.TryGetValue("pieces", out BString pieces) ||
+             pieces.Bytes.IsEmpty ||
+             pieces.Bytes.Length % PieceHashes.HashLength != 0)
+             return Fail("Missing or invalid \"pieces\" (must be a non-empty multiple of 20 bytes)", out error);
+ 
+-        if (!info.TryGet("name", out BString nameValue) || !IsSafePathComponent(nameValue.Utf8String))
++        if (!info.TryGetValue("name", out BString nameValue) || !IsSafePathComponent(nameValue.Utf8String))
+             return Fail("Missing or unsafe \"name\"", out error);
+         string name = nameValue.Utf8String;
+ 
+         // A "files" list means multi-file; otherwise "length" describes the one file.
+-        bool isSingleFile = !info.TryGet("files", out BList fileList);
++        bool isSingleFile = !info.TryGetValue("files", out BList fileList);
+         bool filesOk = isSingleFile
+             ? TryReadSingleFile(info, name, out List<FileEntry> entries, out error)
+             : TryReadMultiFiles(fileList, out entries, out error);
+@@ -74,7 +74,7 @@ public static class TorrentReader
+             createdBy: root.GetString("created by"),
+             name: name,
+             pieceLength: pieceLength,
+-            isPrivate: info.TryGet("private", out BInteger flag) && flag.Value == 1,
++            isPrivate: info.TryGetValue("private", out BInteger flag) && flag.Value == 1,
+             pieces: new PieceHashes(pieces.Bytes),
+             files: BuildFiles(entries, pieceLength),
+             totalLength: totalLength,
+@@ -90,7 +90,7 @@ public static class TorrentReader
+     {
+         entries = null;
+ 
+-        if (!info.TryGet("length", out BInteger length) || length.Value < 0)
++        if (!info.TryGetValue("length", out BInteger length) || length.Value < 0)
+             return Fail("Missing or invalid \"length\"", out error);
+ 
+         entries = [new FileEntry(name, length.Value, info.GetString("md5sum"))];
+@@ -113,7 +113,7 @@ public static class TorrentReader
+             if (item is not BDictionary file)
+                 return Fail("Each entry in \"files\" must be a dictionary", out error);
+ 
+-            if (!file.TryGet("length", out BInteger length) || length.Value < 0)
++            if (!file.TryGetValue("length", out BInteger length) || length.Value < 0)
+                 return Fail("File entry has a missing or invalid \"length\"", out error);
+ 
+             if (!TryReadPath(file, out string path))
+@@ -132,7 +132,7 @@ public static class TorrentReader
+     {
+         path = null;
+ 
+-        if (!file.TryGet("path", out BList parts) || parts.Count == 0)
++        if (!file.TryGetValue("path", out BList parts) || parts.Count == 0)
+             return false;
+ 
+         var components = new string[parts.Count];
+@@ -178,7 +178,7 @@ public static class TorrentReader
+     // Lenient on purpose: a bad tier or tracker entry is skipped rather than discarding the whole list.
+     private static IReadOnlyList<IReadOnlyList<string>> ReadTrackerTiers(BDictionary root)
+     {
+-        if (!root.TryGet("announce-list", out BList list))
++        if (!root.TryGetValue("announce-list", out BList list))
+             return Array.Empty<IReadOnlyList<string>>();
+ 
+         var tiers = new List<IReadOnlyList<string>>();
+@@ -204,7 +204,7 @@ public static class TorrentReader
+ 
+     // DateTimeOffset.FromUnixTimeSeconds throws outside this range, so check first.
+     private static DateTimeOffset? ReadCreationDate(BDictionary root) =>
+-        root.TryGet("creation date", out BInteger seconds) &&
++        root.TryGetValue("creation date", out BInteger seconds) &&
+         seconds.Value is >= -62135596800L and <= 253402300799L
+             ? DateTimeOffset.FromUnixTimeSeconds(seconds.Value)
+             : null;
+diff --git a/Arivi/Wire/DecodeStatus.cs b/Arivi/Wire/DecodeStatus.cs
+new file mode 100644
+index 0000000..9e6593f
+--- /dev/null
++++ b/Arivi/Wire/DecodeStatus.cs
+@@ -0,0 +1,14 @@
++namespace Arivi.Wire;
++
++/// <summary>Result of trying to decode one item from a partially received byte stream.</summary>
++public enum DecodeStatus
++{
++    /// <summary>An item was decoded and consumed from the buffer.</summary>
++    Decoded,
++
++    /// <summary>The buffer holds only part of an item; nothing was consumed. Read more bytes and retry.</summary>
++    NeedMoreData,
++
++    /// <summary>The bytes are not valid protocol. The connection should be dropped.</summary>
++    Error,
++}
+diff --git a/Arivi/Wire/Handshake.cs b/Arivi/Wire/Handshake.cs
+new file mode 100644
+index 0000000..3ef61d4
+--- /dev/null
++++ b/Arivi/Wire/Handshake.cs
+@@ -0,0 +1,30 @@
++using System;
++using Arivi.MetaInfo;
++
++namespace Arivi.Wire;
++
++/// <summary>
++/// The fixed 68-byte message both sides send first: protocol name, 8 reserved feature bits,
++/// the torrent's info-hash, and the sender's peer id.
++/// </summary>
++/// <param name="Reserved">The 8 reserved bytes as a big-endian integer (byte 0 is the most significant).</param>
++/// <param name="InfoHash">Which torrent the sender wants to talk about.</param>
++/// <param name="PeerId">The sender's 20-byte id.</param>
++public readonly record struct Handshake(ulong Reserved, InfoHash InfoHash, ReadOnlyMemory<byte> PeerId)
++{
++    public const int Length = 68;
++    public const int PeerIdLength = 20;
++
++    /// <summary>Reserved byte 5, bit 0x10: BEP 10 extension protocol.</summary>
++    public const ulong ExtensionProtocolBit = 0x0000_0000_0010_0000UL;
++
++    /// <summary>Reserved byte 7, bit 0x04: BEP 6 fast extension.</summary>
++    public const ulong FastExtensionBit = 0x0000_0000_0000_0004UL;
++
++    /// <summary>Reserved byte 7, bit 0x01: BEP 5 DHT.</summary>
++    public const ulong DhtBit = 0x0000_0000_0000_0001UL;
++
++    public bool SupportsExtensionProtocol => (Reserved & ExtensionProtocolBit) != 0;
++    public bool SupportsFastExtension => (Reserved & FastExtensionBit) != 0;
++    public bool SupportsDht => (Reserved & DhtBit) != 0;
++}
+diff --git a/Arivi/Wire/MessageKind.cs b/Arivi/Wire/MessageKind.cs
+new file mode 100644
+index 0000000..cd0d8f7
+--- /dev/null
++++ b/Arivi/Wire/MessageKind.cs
+@@ -0,0 +1,23 @@
++namespace Arivi.Wire;
++
++/// <summary>
++/// Peer-wire message types. Values 0-9 are the message ids on the wire (BEP 3, plus Port from BEP 5).
++/// <see cref="Unknown"/> and <see cref="KeepAlive"/> are not wire ids: a keep-alive is a zero-length
++/// message with no id, and any id not listed here decodes as Unknown so extensions can be ignored safely.
++/// </summary>
++public enum MessageKind : byte
++{
++    Choke = 0,
++    Unchoke = 1,
++    Interested = 2,
++    NotInterested = 3,
++    Have = 4,
++    Bitfield = 5,
++    Request = 6,
++    Piece = 7,
++    Cancel = 8,
++    Port = 9,
++
++    Unknown = 254,
++    KeepAlive = 255,
++}
+diff --git a/Arivi/Wire/WireCodec.cs b/Arivi/Wire/WireCodec.cs
+new file mode 100644
+index 0000000..002992c
+--- /dev/null
++++ b/Arivi/Wire/WireCodec.cs
+@@ -0,0 +1,360 @@
++using System;
++using System.Buffers;
++using System.Buffers.Binary;
++using Arivi.MetaInfo;
++
++namespace Arivi.Wire;
++
++/// <summary>
++/// Pure, synchronous encoder/decoder for the peer wire protocol. No sockets, tasks or actors:
++/// it works on <see cref="ReadOnlySequence{T}"/> (what a PipeReader hands you) and spans, which makes it
++/// trivial to unit test and to fuzz. It never throws: malformed input is reported through
++/// <see cref="DecodeStatus.Error"/> and an error message.
++/// </summary>
++public static class WireCodec
++{
++    /// <summary>
++    /// Default cap on a message's declared length (1 MiB). A Piece message is about 16 KiB, and a Bitfield for
++    /// a torrent of 8 million pieces fits; anything larger is hostile or corrupt and is rejected before buffering.
++    /// </summary>
++    public const int DefaultMaxMessageLength = 1 << 20;
++
++    private const int LengthPrefixSize = 4;
++    private const int RequestPayloadSize = 12;   // index, begin, length
++    private const int PieceHeaderSize = 8;       // index, begin
++    private const int MaxFixedHeader = 12;
++
++    private static ReadOnlySpan<byte> ProtocolName => "BitTorrent protocol"u8;
++
++    // ---------------------------------------------------------------- handshake
++
++    /// <summary>
++    /// Decodes the handshake from the start of <paramref name="buffer"/>. On <see cref="DecodeStatus.Decoded"/>,
++    /// <paramref name="buffer"/> is advanced past it. Garbage is rejected as soon as the first bytes arrive,
++    /// without waiting for all 68.
++    /// </summary>
++    public static DecodeStatus TryDecodeHandshake(
++        ref ReadOnlySequence<byte> buffer,
++        out Handshake handshake,
++        out string error)
++    {
++        handshake = default;
++        error = null;
++
++        if (buffer.IsEmpty)
++            return DecodeStatus.NeedMoreData;
++
++        int available = (int)Math.Min(buffer.Length, Handshake.Length);
++        Span<byte> raw = stackalloc byte[Handshake.Length];
++        buffer.Slice(0, available).CopyTo(raw);
++
++        if (raw[0] != ProtocolName.Length)
++        {
++            error = "Handshake does not start with the protocol name length";
++            return DecodeStatus.Error;
++        }
++
++        int checkedNameBytes = Math.Min(available - 1, ProtocolName.Length);
++        if (!raw.Slice(1, checkedNameBytes).SequenceEqual(ProtocolName[..checkedNameBytes]))
++        {
++            error = "Not the BitTorrent protocol";
++            return DecodeStatus.Error;
++        }
++
++        if (available < Handshake.Length)
++            return DecodeStatus.NeedMoreData;
++
++        ulong reserved = BinaryPrimitives.ReadUInt64BigEndian(raw.Slice(20, 8));
++        InfoHash.TryCreate(raw.Slice(28, InfoHash.Length), out InfoHash infoHash); // length is fixed, cannot fail
++        byte[] peerId = raw.Slice(48, Handshake.PeerIdLength).ToArray();
++
++        handshake = new Handshake(reserved, infoHash, peerId);
++        buffer = buffer.Slice(Handshake.Length);
++        return DecodeStatus.Decoded;
++    }
++
++    /// <summary>Writes the 68-byte handshake. False if the destination is too small or the info-hash/peer id has the wrong length.</summary>
++    public static bool TryEncodeHandshake(in Handshake handshake, Span<byte> destination, out int written)
++    {
++        written = 0;
++
++        if (destination.Length < Handshake.Length ||
++            handshake.PeerId.Length != Handshake.PeerIdLength ||
++            handshake.InfoHash.Bytes.Length != InfoHash.Length)
++            return false;
++
++        destination[0] = (byte)ProtocolName.Length;
++        ProtocolName.CopyTo(destination[1..]);
++        BinaryPrimitives.WriteUInt64BigEndian(destination.Slice(20, 8), handshake.Reserved);
++        handshake.InfoHash.Bytes.Span.CopyTo(destination.Slice(28));
++        handshake.PeerId.Span.CopyTo(destination.Slice(48));
++
++        written = Handshake.Length;
++        return true;
++    }
++
++    // ---------------------------------------------------------------- decode
++
++    /// <summary>
++    /// Decodes one length-prefixed message from the start of <paramref name="buffer"/>.
++    /// On <see cref="DecodeStatus.Decoded"/>, <paramref name="buffer"/> is advanced past the message; otherwise it is unchanged.
++    /// Call in a loop until it returns NeedMoreData, then advance the PipeReader to the buffer's start.
++    /// </summary>
++    public static DecodeStatus TryDecode(
++        ref ReadOnlySequence<byte> buffer,
++        out WireMessage message,
++        out string error,
++        int maxMessageLength = DefaultMaxMessageLength)
++    {
++        message = default;
++        error = null;
++
++        if (buffer.Length < LengthPrefixSize)
++            return DecodeStatus.NeedMoreData;
++
++        Span<byte> prefix = stackalloc byte[LengthPrefixSize];
++        buffer.Slice(0, LengthPrefixSize).CopyTo(prefix);
++        uint length = BinaryPrimitives.ReadUInt32BigEndian(prefix);
++
++        // Checked before waiting for the body, so a hostile length can never make us buffer gigabytes.
++        if (maxMessageLength < 0 || length > (uint)maxMessageLength)
++        {
++            error = "Message length exceeds the limit";
++            return DecodeStatus.Error;
++        }
++
++        if (buffer.Length - LengthPrefixSize < length)
++            return DecodeStatus.NeedMoreData;
++
++        if (length == 0)
++        {
++            message = WireMessage.KeepAlive;
++            buffer = buffer.Slice(LengthPrefixSize);
++            return DecodeStatus.Decoded;
++        }
++
++        ReadOnlySequence<byte> body = buffer.Slice(LengthPrefixSize, length);
++
++        Span<byte> idByte = stackalloc byte[1];
++        body.Slice(0, 1).CopyTo(idByte);
++
++        if (!TryDecodeBody(idByte[0], body.Slice(1), out message, out error))
++            return DecodeStatus.Error;
++
++        buffer = buffer.Slice(LengthPrefixSize + (long)length);
++        return DecodeStatus.Decoded;
++    }
++
++    private static bool TryDecodeBody(byte id, ReadOnlySequence<byte> payload, out WireMessage message, out string error)
++    {
++        message = default;
++        error = null;
++
++        long size = payload.Length;
++        Span<byte> fields = stackalloc byte[MaxFixedHeader];
++
++        switch ((MessageKind)id)
++        {
++            case MessageKind.Choke:
++            case MessageKind.Unchoke:
++            case MessageKind.Interested:
++            case MessageKind.NotInterested:
++                if (size != 0)
++                    return Fail("Message must have no payload", out error);
++
++                message = new WireMessage((MessageKind)id);
++                return true;
++
++            case MessageKind.Have:
++                if (size != 4)
++                    return Fail("Have must carry exactly one piece index", out error);
++
++                payload.CopyTo(fields);
++                if (!TryReadInt32(fields, 0, out int haveIndex))
++                    return Fail("Piece index is out of range", out error);
++
++                message = WireMessage.Have(haveIndex);
++                return true;
++
++            case MessageKind.Bitfield:
++                message = WireMessage.Bitfield(payload.ToArray());
++                return true;
++
++            case MessageKind.Request:
++            case MessageKind.Cancel:
++                if (size != RequestPayloadSize)
++                    return Fail("Request/Cancel must carry index, begin and length", out error);
++
++                payload.CopyTo(fields);
++                if (!TryReadInt32(fields, 0, out int index) ||
++                    !TryReadInt32(fields, 4, out int begin) ||
++                    !TryReadInt32(fields, 8, out int blockLength))
++                    return Fail("Block coordinates are out of range", out error);
++
++                message = (MessageKind)id == MessageKind.Request
++                    ? WireMessage.Request(index, begin, blockLength)
++                    : WireMessage.Cancel(index, begin, blockLength);
++                return true;
++
++            case MessageKind.Piece:
++                if (size < PieceHeaderSize)
++                    return Fail("Piece is too short for its header", out error);
++
++                payload.Slice(0, PieceHeaderSize).CopyTo(fields);
++                if (!TryReadInt32(fields, 0, out int pieceIndex) ||
++                    !TryReadInt32(fields, 4, out int pieceBegin))
++                    return Fail("Block coordinates are out of range", out error);
++
++                // The block is copied so it outlives the pipe buffer. Swap for a pooled buffer if profiling shows churn.
++                message = WireMessage.Piece(pieceIndex, pieceBegin, payload.Slice(PieceHeaderSize).ToArray());
++                return true;
++
++            case MessageKind.Port:
++                if (size != 2)
++                    return Fail("Port must carry exactly two bytes", out error);
++
++                payload.CopyTo(fields);
++                message = WireMessage.Port(BinaryPrimitives.ReadUInt16BigEndian(fields));
++                return true;
++
++            default:
++                // Extension messages (BEP 10 uses id 20) and anything newer: hand it up so the caller can ignore it.
++                message = new WireMessage(MessageKind.Unknown, Index: id, Payload: payload.ToArray());
++                return true;
++        }
++    }
++
++    // Values are unsigned 32-bit on the wire; anything above int.MaxValue cannot be a valid index or offset here.
++    private static bool TryReadInt32(ReadOnlySpan<byte> source, int offset, out int value)
++    {
++        uint raw = BinaryPrimitives.ReadUInt32BigEndian(source[offset..]);
++        value = (int)raw;
++        return raw <= int.MaxValue;
++    }
++
++    private static bool Fail(string message, out string error)
++    {
++        error = message;
++        return false;
++    }
++
++    // ---------------------------------------------------------------- encode
++
++    /// <summary>
++    /// Number of bytes <paramref name="message"/> occupies on the wire including its length prefix,
++    /// or -1 if it cannot be encoded (negative values, a port above 65535, or an Unknown kind).
++    /// </summary>
++    public static int GetEncodedLength(in WireMessage message)
++    {
++        const int maxPayload = int.MaxValue - 13;
++        int payload = message.Payload.Length;
++
++        switch (message.Kind)
++        {
++            case MessageKind.KeepAlive:
++                return LengthPrefixSize;
++
++            case MessageKind.Choke:
++            case MessageKind.Unchoke:
++            case MessageKind.Interested:
++            case MessageKind.NotInterested:
++                return LengthPrefixSize + 1;
++
++            case MessageKind.Have:
++                return message.Index >= 0 ? LengthPrefixSize + 1 + 4 : -1;
++
++            case MessageKind.Bitfield:
++                return payload <= maxPayload ? LengthPrefixSize + 1 + payload : -1;
++
++            case MessageKind.Request:
++            case MessageKind.Cancel:
++                return message.Index >= 0 && message.Begin >= 0 && message.Length >= 0
++                    ? LengthPrefixSize + 1 + RequestPayloadSize
++                    : -1;
++
++            case MessageKind.Piece:
++                return message.Index >= 0 && message.Begin >= 0 && payload <= maxPayload
++                    ? LengthPrefixSize + 1 + PieceHeaderSize + payload
++                    : -1;
++
++            case MessageKind.Port:
++                return (uint)message.Index <= ushort.MaxValue ? LengthPrefixSize + 1 + 2 : -1;
++
++            default:
++                return -1;
++        }
++    }
++
++    /// <summary>
++    /// Encodes <paramref name="message"/> into <paramref name="destination"/>. False if the message cannot be
++    /// encoded or the destination is too small; use <see cref="GetEncodedLength"/> to size the buffer.
++    /// For Piece, the block is <see cref="WireMessage.Payload"/>; <see cref="WireMessage.Length"/> is not used.
++    /// </summary>
++    public static bool TryEncode(in WireMessage message, Span<byte> destination, out int written)
++    {
++        written = 0;
++
++        int total = GetEncodedLength(message);
++        if (total < 0 || destination.Length < total)
++            return false;
++
++        BinaryPrimitives.WriteUInt32BigEndian(destination, (uint)(total - LengthPrefixSize));
++
++        if (message.Kind == MessageKind.KeepAlive)
++        {
++            written = total;
++            return true;
++        }
++
++        destination[LengthPrefixSize] = (byte)message.Kind;
++        Span<byte> body = destination[(LengthPrefixSize + 1)..];
++
++        switch (message.Kind)
++        {
++            case MessageKind.Have:
++                BinaryPrimitives.WriteInt32BigEndian(body, message.Index);
++                break;
++
++            case MessageKind.Bitfield:
++                message.Payload.Span.CopyTo(body);
++                break;
++
++            case MessageKind.Request:
++            case MessageKind.Cancel:
++                BinaryPrimitives.WriteInt32BigEndian(body, message.Index);
++                BinaryPrimitives.WriteInt32BigEndian(body[4..], message.Begin);
++                BinaryPrimitives.WriteInt32BigEndian(body[8..], message.Length);
++                break;
++
++            case MessageKind.Piece:
++                BinaryPrimitives.WriteInt32BigEndian(body, message.Index);
++                BinaryPrimitives.WriteInt32BigEndian(body[4..], message.Begin);
++                message.Payload.Span.CopyTo(body[PieceHeaderSize..]);
++                break;
++
++            case MessageKind.Port:
++                BinaryPrimitives.WriteUInt16BigEndian(body, (ushort)message.Index);
++                break;
++        }
++
++        written = total;
++        return true;
++    }
++
++    /// <summary>
++    /// Writes <paramref name="message"/> to a PipeWriter or any other <see cref="IBufferWriter{T}"/>.
++    /// False (and nothing written) if the message cannot be encoded.
++    /// </summary>
++    public static bool TryWrite(IBufferWriter<byte> writer, in WireMessage message)
++    {
++        int total = GetEncodedLength(message);
++        if (total < 0)
++            return false;
++
++        if (!TryEncode(message, writer.GetSpan(total), out int written))
++            return false;
++
++        writer.Advance(written);
++        return true;
++    }
++}
+diff --git a/Arivi/Wire/WireMessage.cs b/Arivi/Wire/WireMessage.cs
+new file mode 100644
+index 0000000..d10fcdd
+--- /dev/null
++++ b/Arivi/Wire/WireMessage.cs
+@@ -0,0 +1,46 @@
++using System;
++
++namespace Arivi.Wire;
++
++/// <summary>
++/// One peer-wire message. Which fields are meaningful depends on <see cref="Kind"/>:
++/// <list type="bullet">
++/// <item>Have: <see cref="Index"/> is the piece index.</item>
++/// <item>Request, Cancel: <see cref="Index"/>, <see cref="Begin"/> and <see cref="Length"/> describe the block.</item>
++/// <item>Piece: <see cref="Index"/>, <see cref="Begin"/>, and the block bytes in <see cref="Payload"/> (<see cref="Length"/> equals their size).</item>
++/// <item>Bitfield: <see cref="Payload"/> is the raw bit array, high bit of the first byte = piece 0.</item>
++/// <item>Port: <see cref="Index"/> holds the DHT port.</item>
++/// <item>Unknown: <see cref="Index"/> holds the raw message id and <see cref="Payload"/> the body.</item>
++/// </list>
++/// The decoder only checks structure (sizes and ranges that fit an int). Whether an index is within the
++/// torrent, or a block length is acceptable, is for the caller to validate against the torrent.
++/// Decoded payloads are copies, so they stay valid after the input buffer is advanced.
++/// </summary>
++public readonly record struct WireMessage(
++    MessageKind Kind,
++    int Index = 0,
++    int Begin = 0,
++    int Length = 0,
++    ReadOnlyMemory<byte> Payload = default)
++{
++    public static WireMessage KeepAlive => new(MessageKind.KeepAlive);
++    public static WireMessage Choke => new(MessageKind.Choke);
++    public static WireMessage Unchoke => new(MessageKind.Unchoke);
++    public static WireMessage Interested => new(MessageKind.Interested);
++    public static WireMessage NotInterested => new(MessageKind.NotInterested);
++
++    public static WireMessage Have(int pieceIndex) => new(MessageKind.Have, pieceIndex);
++
++    public static WireMessage Bitfield(ReadOnlyMemory<byte> bits) => new(MessageKind.Bitfield, Payload: bits);
++
++    public static WireMessage Request(int pieceIndex, int begin, int length) =>
++        new(MessageKind.Request, pieceIndex, begin, length);
++
++    public static WireMessage Cancel(int pieceIndex, int begin, int length) =>
++        new(MessageKind.Cancel, pieceIndex, begin, length);
++
++    public static WireMessage Piece(int pieceIndex, int begin, ReadOnlyMemory<byte> block) =>
++        new(MessageKind.Piece, pieceIndex, begin, block.Length, block);
++
++    public static WireMessage Port(ushort port) => new(MessageKind.Port, port);
++}
+diff --git a/Directory.Packages.props b/Directory.Packages.props
+index 1932808..9e3f8ce 100644
+--- a/Directory.Packages.props
++++ b/Directory.Packages.props
+@@ -2,4 +2,10 @@
+   <PropertyGroup>
+     <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+   </PropertyGroup>
++  <ItemGroup>
++    <!-- Versions are a starting point; bump to the latest stable when you first restore. -->
++    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
++    <PackageVersion Include="xunit" Version="2.9.3" />
++    <PackageVersion Include="xunit.runner.visualstudio" Version="3.1.4" />
++  </ItemGroup>
+ </Project>

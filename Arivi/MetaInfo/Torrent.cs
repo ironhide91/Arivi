@@ -1,7 +1,7 @@
 using System;
 using System.Collections.Generic;
 
-namespace FlyingRaijin.Engine.MetaInfo;
+namespace Arivi.MetaInfo;
 
 /// <summary>
 /// A validated, immutable view of a .torrent file (BEP 3). Create it with <see cref="TorrentReader"/>.

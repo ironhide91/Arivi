@@ -46,7 +46,7 @@ public sealed class BDictionary : BValue, IReadOnlyCollection<KeyValuePair<BStri
 
         int length = Encoding.UTF8.GetByteCount(key);
 
-        byte[]? rented = null;
+        byte[] rented = null;
         Span<byte> buffer = length <= StackKeyBytes
             ? stackalloc byte[StackKeyBytes]
             : (rented = ArrayPool<byte>.Shared.Rent(length));

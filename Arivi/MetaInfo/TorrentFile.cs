@@ -1,4 +1,4 @@
-namespace FlyingRaijin.Engine.MetaInfo;
+namespace Arivi.MetaInfo;
 
 /// <summary>
 /// One file inside the torrent's single contiguous byte stream.

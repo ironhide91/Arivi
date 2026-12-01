@@ -1,8 +1,8 @@
 using System;
 using System.Collections.Generic;
-using FlyingRaijin.Bencode;
+using Arivi.Bencode;
 
-namespace FlyingRaijin.Engine.MetaInfo;
+namespace Arivi.MetaInfo;
 
 /// <summary>
 /// Validates a parsed bencode document and turns it into a <see cref="Torrent"/>.
@@ -24,24 +24,24 @@ public static class TorrentReader
             return Fail("Root value must be a dictionary", out error);
 
         // HasInfoDictionary means the parser saw a root "info" dictionary, so the info-hash is computable.
-        if (!document.HasInfoDictionary || !root.TryGet("info", out BDictionary info))
+        if (!document.HasInfoDictionary || !root.TryGetValue("info", out BDictionary info))
             return Fail("Missing \"info\" dictionary", out error);
 
-        if (!info.TryGet("piece length", out BInteger pieceLengthValue) || pieceLengthValue.Value is <= 0 or > int.MaxValue)
+        if (!info.TryGetValue("piece length", out BInteger pieceLengthValue) || pieceLengthValue.Value is <= 0 or > int.MaxValue)
             return Fail("Missing or invalid \"piece length\"", out error);
         int pieceLength = (int)pieceLengthValue.Value;
 
-        if (!info.TryGet("pieces", out BString pieces) ||
+        if (!info.TryGetValue("pieces", out BString pieces) ||
             pieces.Bytes.IsEmpty ||
             pieces.Bytes.Length % PieceHashes.HashLength != 0)
             return Fail("Missing or invalid \"pieces\" (must be a non-empty multiple of 20 bytes)", out error);
 
-        if (!info.TryGet("name", out BString nameValue) || !IsSafePathComponent(nameValue.Utf8String))
+        if (!info.TryGetValue("name", out BString nameValue) || !IsSafePathComponent(nameValue.Utf8String))
             return Fail("Missing or unsafe \"name\"", out error);
         string name = nameValue.Utf8String;
 
         // A "files" list means multi-file; otherwise "length" describes the one file.
-        bool isSingleFile = !info.TryGet("files", out BList fileList);
+        bool isSingleFile = !info.TryGetValue("files", out BList fileList);
         bool filesOk = isSingleFile
             ? TryReadSingleFile(info, name, out List<FileEntry> entries, out error)
             : TryReadMultiFiles(fileList, out entries, out error);
@@ -74,7 +74,7 @@ public static class TorrentReader
             createdBy: root.GetString("created by"),
             name: name,
             pieceLength: pieceLength,
-            isPrivate: info.TryGet("private", out BInteger flag) && flag.Value == 1,
+            isPrivate: info.TryGetValue("private", out BInteger flag) && flag.Value == 1,
             pieces: new PieceHashes(pieces.Bytes),
             files: BuildFiles(entries, pieceLength),
             totalLength: totalLength,
@@ -90,7 +90,7 @@ public static class TorrentReader
     {
         entries = null;
 
-        if (!info.TryGet("length", out BInteger length) || length.Value < 0)
+        if (!info.TryGetValue("length", out BInteger length) || length.Value < 0)
             return Fail("Missing or invalid \"length\"", out error);
 
         entries = [new FileEntry(name, length.Value, info.GetString("md5sum"))];
@@ -113,7 +113,7 @@ public static class TorrentReader
             if (item is not BDictionary file)
                 return Fail("Each entry in \"files\" must be a dictionary", out error);
 
-            if (!file.TryGet("length", out BInteger length) || length.Value < 0)
+            if (!file.TryGetValue("length", out BInteger length) || length.Value < 0)
                 return Fail("File entry has a missing or invalid \"length\"", out error);
 
             if (!TryReadPath(file, out string path))
@@ -132,7 +132,7 @@ public static class TorrentReader
     {
         path = null;
 
-        if (!file.TryGet("path", out BList parts) || parts.Count == 0)
+        if (!file.TryGetValue("path", out BList parts) || parts.Count == 0)
             return false;
 
         var components = new string[parts.Count];
@@ -178,7 +178,7 @@ public static class TorrentReader
     // Lenient on purpose: a bad tier or tracker entry is skipped rather than discarding the whole list.
     private static IReadOnlyList<IReadOnlyList<string>> ReadTrackerTiers(BDictionary root)
     {
-        if (!root.TryGet("announce-list", out BList list))
+        if (!root.TryGetValue("announce-list", out BList list))
             return Array.Empty<IReadOnlyList<string>>();
 
         var tiers = new List<IReadOnlyList<string>>();
@@ -204,7 +204,7 @@ public static class TorrentReader
 
     // DateTimeOffset.FromUnixTimeSeconds throws outside this range, so check first.
     private static DateTimeOffset? ReadCreationDate(BDictionary root) =>
-        root.TryGet("creation date", out BInteger seconds) &&
+        root.TryGetValue("creation date", out BInteger seconds) &&
         seconds.Value is >= -62135596800L and <= 253402300799L
             ? DateTimeOffset.FromUnixTimeSeconds(seconds.Value)
             : null;
