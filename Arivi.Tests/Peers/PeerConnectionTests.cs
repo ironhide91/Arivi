@@ -21,22 +21,22 @@ public class PeerConnectionTests
     {
         private readonly Channel<PeerInput> _events = Channel.CreateUnbounded<PeerInput>();
 
-        public Harness(int outboxCapacity = 256, Func<PeerInput, ValueTask> gate = null)
+        public Harness(int outboxCapacity = 256, int inboundWindow = 64)
         {
             (IDuplexPipe local, IDuplexPipe remote) = DuplexPipe.CreatePair();
             Remote = new WireStream(remote);
             RemotePipe = remote;
-            Connection = new PeerConnection(local, async input =>
+            Connection = new PeerConnection(local, input =>
             {
                 _events.Writer.TryWrite(input);
-                if (gate is not null)
-                    await gate(input);
-            }, outboxCapacity);
+                return ValueTask.CompletedTask;
+            }, outboxCapacity, inboundWindow: inboundWindow);
         }
 
         public PeerConnection Connection { get; }
         public WireStream Remote { get; }
         public IDuplexPipe RemotePipe { get; }
+        public int Delivered => _events.Reader.Count;
 
         public async Task<PeerInput> NextEventAsync() =>
             await Wait.ForAsync(_events.Reader.ReadAsync().AsTask(), "a connection event");
@@ -163,23 +163,17 @@ public class PeerConnectionTests
     }
 
     [Fact]
-    public async Task ASlowConsumerStopsTheReadLoopSoTheSenderIsHeldBack()
+    public async Task ReadingStopsOnceTheInboundWindowIsFullUntilItemsAreAcknowledged()
     {
-        var release = new TaskCompletionSource();
-        int received = 0;
-        var harness = new Harness(gate: async input =>
-        {
-            if (input is MessageReceived && Interlocked.Increment(ref received) == 1)
-                await release.Task;       // the consumer is stuck on the first message
-        });
+        var harness = new Harness(inboundWindow: 3);
         harness.Connection.Start();
 
-        await harness.Remote.SendHandshakeAsync(RemoteHandshake(), default);
+        await harness.Remote.SendHandshakeAsync(RemoteHandshake(), default);      // uses the first of 3 credits
 
         // Keep sending until the pipe pushes back. Without backpressure this loop would never block.
         Task<bool> sender = Task.Run(async () =>
         {
-            for (int i = 0; i < 100_000; i++)
+            for (int i = 0; i < 20_000; i++)
             {
                 WireCodec.TryWrite(harness.RemotePipe.Output, WireMessage.Have(i % 5));
                 FlushResult flush = await harness.RemotePipe.Output.FlushAsync();
@@ -191,11 +185,25 @@ public class PeerConnectionTests
         });
 
         await Task.Delay(500);
-        Assert.False(sender.IsCompleted);          // held back by the stuck consumer
-        Assert.Equal(1, Volatile.Read(ref received));
+        Assert.False(sender.IsCompleted);          // held back: nobody acknowledged anything
+        Assert.Equal(3, harness.Delivered);        // exactly the window: the handshake plus two messages
 
-        release.SetResult();
-        Assert.True(await Wait.ForAsync(sender, "the sender to finish once the consumer caught up", 30_000));
+        // A consumer that keeps up acknowledges as it goes, and everything flows.
+        using var cts = new CancellationTokenSource();
+        Task acknowledger = Task.Run(async () =>
+        {
+            while (!cts.IsCancellationRequested)
+            {
+                for (int i = 0; i < 20; i++)
+                    harness.Connection.Acknowledge();
+
+                await Task.Delay(1);
+            }
+        });
+
+        Assert.True(await Wait.ForAsync(sender, "the sender to finish once the consumer caught up", 60_000));
+        cts.Cancel();
+        await acknowledger;
         harness.Connection.Close();
     }
 }

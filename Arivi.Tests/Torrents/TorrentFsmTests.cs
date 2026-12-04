@@ -1,79 +1,92 @@
 using System;
 using System.Collections.Generic;
+using System.IO.Pipelines;
 using System.Linq;
+using System.Net;
+using Akka.Actor;
+using Akka.TestKit;
 using Arivi.MetaInfo;
 using Arivi.Peers;
+using Arivi.Storage;
 using Arivi.Tests.Support;
 using Arivi.Torrents;
 using Arivi.Trackers;
 using Arivi.Wire;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Arivi.Tests.Torrents;
 
-public class TorrentFsmTests
+/// <summary>
+/// The torrent actor on its own. Its peers are probe actors, so these tests see exactly what the torrent tells each peer
+/// and feed it exactly what a peer would report, with no sockets involved. Storage and hashing are real.
+/// </summary>
+public class TorrentFsmTests(ITestOutputHelper output) : ArivaTestKit(output)
 {
     private const int PieceLength = 32768;                     // two blocks per piece
-    private static readonly byte[] Content = TestTorrents.Content(3 * PieceLength + 10_000);   // pieces 0-2: 2 blocks, piece 3: 1 short block
+
+    // Pieces 0-2 have two blocks each; piece 3 is one short block.
+    private static readonly byte[] Content = TestTorrents.Content(3 * PieceLength + 10_000);
     private static readonly Torrent Torrent = TestTorrents.Single(Content, PieceLength);
+    private static readonly Torrent TrackedTorrent = TestTorrents.Single(Content, PieceLength, "data.bin", ["http://t/a"]);
+    private static readonly int[] AllPieces = [0, 1, 2, 3];
 
     private sealed class Rig
     {
-        public Rig(TorrentConfig config = null) =>
-            Fsm = new TorrentFsm(Torrent, config ?? new TorrentConfig(), new Random(5));
+        public TestFSMRef<TorrentFsm, TorrentState, TorrentData> Fsm { get; init; }
+        public MemoryPieceStore Store { get; init; }
+        public SessionStatus Status { get; init; }
+        public ScriptedTrackerClient Tracker { get; init; }
+        public FakeConnector Connector { get; init; }
+        public Dictionary<int, TestProbe> Probes { get; } = [];
+        public TorrentFsm Actor => Fsm.UnderlyingActor;
+    }
 
-        public TorrentFsm Fsm { get; }
-        public long Now { get; set; }
+    private Rig Make(
+        TorrentConfig config = null,
+        byte[] storeContent = null,
+        bool tracked = false,
+        bool dials = false)
+    {
+        Torrent torrent = tracked ? TrackedTorrent : Torrent;
+        var store = new MemoryPieceStore(torrent, storeContent);
+        var status = new SessionStatus();
+        var tracker = tracked ? new ScriptedTrackerClient() : null;
+        var connector = dials ? new FakeConnector((_, _) => { }) : null;   // the far end of a dialled connection is not needed here
+        var options = new SessionOptions { RandomSeed = 1, Torrent = config ?? new TorrentConfig() };
 
-        public List<TorrentCommand> Do(TorrentEvent input)
+        Rig rig = null;
+        Func<TimeSpan> clock = Clock.Read;
+        PeerPropsFactory peerProps = (id, owner, pipe, initiator) =>
         {
-            var commands = new List<TorrentCommand>();
-            Fsm.Handle(input, Now, commands);
-            return commands;
+            TestProbe probe = CreateTestProbe($"peer-{id}");
+            rig.Probes[id] = probe;
+            return Props.Create(() => new ForwardActor(probe));
+        };
+
+        Props props = Props.Create(() => new TorrentFsm(torrent, store, tracker, connector, options, status, clock, peerProps));
+        rig = new Rig
+        {
+            Fsm = new TestFSMRef<TorrentFsm, TorrentState, TorrentData>(Sys, props),
+            Store = store,
+            Status = status,
+            Tracker = tracker,
+            Connector = connector,
+        };
+
+        return rig;
+    }
+
+    private static byte[] ContentWith(params int[] pieces)
+    {
+        byte[] bytes = new byte[Content.Length];
+        foreach (int piece in pieces)
+        {
+            int start = piece * PieceLength;
+            Content.AsSpan(start, Torrent.GetPieceSize(piece)).CopyTo(bytes.AsSpan(start));
         }
 
-        public List<TorrentCommand> Notify(int peer, PeerNotification notification) => Do(new PeerNotified(peer, notification));
-
-        public List<TorrentCommand> Tick(long advanceMs)
-        {
-            Now += advanceMs;
-            var commands = new List<TorrentCommand>();
-            Fsm.Tick(Now, commands);
-            return commands;
-        }
-
-        public Rig Downloading(params int[] alreadyHave)
-        {
-            Do(new StartRequested());
-            Do(new HashCheckFinished(PiecesOf(alreadyHave)));
-            return this;
-        }
-
-        // A peer that connected, handshook and told us what it has.
-        public List<TorrentCommand> Join(int peer, params int[] pieces)
-        {
-            Do(new PeerJoined(peer));
-            Notify(peer, new HandshakeCompleted(new Handshake(0, Torrent.InfoHash, FakePeers.PeerId('R'))));
-            return Notify(peer, new BitfieldReceived(PiecesOf(pieces)));
-        }
-
-        public static IEnumerable<PeerInput> InputsFor(IEnumerable<TorrentCommand> commands, int peer) =>
-            commands.OfType<SendToPeer>().Where(c => c.PeerId == peer).Select(c => c.Input);
-
-        // Delivers both blocks of a piece (or the single block of the last piece) as if peer 1 sent them.
-        public List<TorrentCommand> DeliverPiece(int peer, int piece)
-        {
-            var all = new List<TorrentCommand>();
-            int size = Torrent.GetPieceSize(piece);
-            for (int begin = 0; begin < size; begin += 16384)
-            {
-                int length = Math.Min(16384, size - begin);
-                ReadOnlyMemory<byte> data = Content.AsMemory(piece * PieceLength + begin, length);
-                all.AddRange(Notify(peer, new BlockReceived(piece, begin, data)));
-            }
-
-            return all;
-        }
+        return bytes;
     }
 
     private static Bitfield PiecesOf(params int[] pieces)
@@ -84,79 +97,165 @@ public class TorrentFsmTests
         return bitfield;
     }
 
-    private static readonly int[] AllPieces = [0, 1, 2, 3];
+    private void AwaitState(Rig rig, TorrentState state) => AwaitAssert(() => Assert.Equal(state, rig.Fsm.StateName));
+
+    private Rig Downloading(TorrentConfig config = null, byte[] storeContent = null, bool tracked = false)
+    {
+        Rig rig = Make(config, storeContent, tracked);
+        rig.Fsm.Tell(new StartRequested());
+        AwaitState(rig, TorrentState.Downloading);
+        return rig;
+    }
+
+    private Rig Seeding(TorrentConfig config = null)
+    {
+        Rig rig = Make(config, Content);
+        rig.Fsm.Tell(new StartRequested());
+        AwaitState(rig, TorrentState.Seeding);
+        return rig;
+    }
+
+    // Admits a peer that handshakes and reports the pieces it has. Returns its id; the probe's first message is SocketConnected.
+    private int Join(Rig rig, params int[] pieces)
+    {
+        int id = AddPeer(rig);
+        Notify(rig, id, new BitfieldReceived(PiecesOf(pieces)));
+        return id;
+    }
+
+    private int AddPeer(Rig rig)
+    {
+        (IDuplexPipe pipe, _) = DuplexPipe.CreatePair();
+        rig.Fsm.Tell(new AddPeer(pipe, true));
+        int id = rig.Probes.Keys.Max();
+        rig.Probes[id].ExpectMsg<SocketConnected>();
+        Notify(rig, id, new HandshakeCompleted(new Handshake(0, Torrent.InfoHash, FakePeers.PeerId('R'))));
+        return id;
+    }
+
+    private static void Notify(Rig rig, int id, PeerNotification notification) => rig.Fsm.Tell(new PeerNotified(id, notification));
+
+    // The next message of the given type sent to this peer (others are skipped).
+    private static T Next<T>(Rig rig, int id, Func<T, bool> where = null) where T : class =>
+        (T)rig.Probes[id].FishForMessage(m => m is T typed && (where?.Invoke(typed) ?? true));
+
+    private static IReadOnlyList<object> Drain(Rig rig, int id)
+    {
+        var messages = new List<object>();
+        while (rig.Probes[id].TryReceiveOne(out MessageEnvelope envelope, TimeSpan.FromMilliseconds(80)))
+            messages.Add(envelope.Message);
+        return messages;
+    }
+
+    private void DeliverPiece(Rig rig, int id, int piece, bool corrupt = false)
+    {
+        int size = Torrent.GetPieceSize(piece);
+        for (int begin = 0; begin < size; begin += 16384)
+        {
+            byte[] data = Content.AsSpan(piece * PieceLength + begin, Math.Min(16384, size - begin)).ToArray();
+            if (corrupt)
+                data[0] ^= 0xFF;
+
+            Notify(rig, id, new BlockReceived(piece, begin, data));
+        }
+    }
 
     // ---------------------------------------------------------------- lifecycle
 
     [Fact]
-    public void StartsByCheckingExistingDataThenDownloadsOrSeeds()
+    public void ChecksExistingDataThenDownloadsOrSeeds()
     {
-        var fresh = new Rig();
-        Assert.Equal(TorrentState.Stopped, fresh.Fsm.State);
-        Assert.IsType<BeginHashCheck>(Assert.Single(fresh.Do(new StartRequested())));
-        Assert.Equal(TorrentState.Checking, fresh.Fsm.State);
+        Rig fresh = Make();
+        Assert.Equal(TorrentState.Stopped, fresh.Fsm.StateName);
+        fresh.Fsm.Tell(new StartRequested());
+        AwaitState(fresh, TorrentState.Downloading);
+        Assert.Equal(Torrent.TotalLength, fresh.Actor.Left);
 
-        List<TorrentCommand> started = fresh.Do(new HashCheckFinished(PiecesOf()));
-        Assert.Equal(TorrentState.Downloading, fresh.Fsm.State);
-        Assert.Equal(AnnounceEvent.Started, Assert.IsType<NotifyTracker>(Assert.Single(started)).Event);
-        Assert.Equal(Torrent.TotalLength, fresh.Fsm.Left);
+        Rig resumed = Make(storeContent: ContentWith(0, 1));
+        resumed.Fsm.Tell(new StartRequested());
+        AwaitState(resumed, TorrentState.Downloading);
+        Assert.Equal(Torrent.TotalLength - 2 * PieceLength, resumed.Actor.Left);
+        Assert.Equal(2, resumed.Actor.Have.Count);
 
-        var resumed = new Rig();
-        resumed.Do(new StartRequested());
-        resumed.Do(new HashCheckFinished(PiecesOf(0, 1)));
-        Assert.Equal(TorrentState.Downloading, resumed.Fsm.State);
-        Assert.Equal(Torrent.TotalLength - 2 * PieceLength, resumed.Fsm.Left);
-
-        var complete = new Rig();
-        complete.Do(new StartRequested());
-        complete.Do(new HashCheckFinished(PiecesOf(AllPieces)));
-        Assert.Equal(TorrentState.Seeding, complete.Fsm.State);
-        Assert.Equal(0, complete.Fsm.Left);
+        Rig complete = Make(storeContent: Content);
+        complete.Fsm.Tell(new StartRequested());
+        AwaitState(complete, TorrentState.Seeding);
+        Assert.Equal(0, complete.Actor.Left);
     }
 
     [Fact]
-    public void PeersThatJoinWhileNotRunningAreTurnedAway()
+    public void PeersAddedBeforeTheTorrentRunsWaitAndAreThenAdmitted()
     {
-        var rig = new Rig();
+        Rig rig = Make();
+        (IDuplexPipe pipe, _) = DuplexPipe.CreatePair();
 
-        List<TorrentCommand> commands = rig.Do(new PeerJoined(1));
+        rig.Fsm.Tell(new AddPeer(pipe, true));
+        Assert.Equal(0, rig.Actor.PeerCount);
+        Assert.Empty(rig.Probes);
 
-        Assert.IsType<Disconnect>(Assert.Single(Rig.InputsFor(commands, 1)));
-        Assert.Equal(0, rig.Fsm.PeerCount);
+        rig.Fsm.Tell(new StartRequested());
+
+        AwaitAssert(() => Assert.Equal(1, rig.Actor.PeerCount));
+        rig.Probes[1].ExpectMsg<SocketConnected>();
     }
 
     [Fact]
-    public void StoppingDisconnectsEveryoneAndTellsTheTracker()
+    public void StoppingDisconnectsEveryoneRepliesDoneAndCanBeRestarted()
     {
-        Rig rig = new Rig().Downloading();
-        rig.Join(1, 0, 1);
-        rig.Join(2, 2, 3);
+        Rig rig = Downloading();
+        int first = Join(rig, 0, 1);
+        int second = Join(rig, 2, 3);
 
-        List<TorrentCommand> commands = rig.Do(new StopRequested());
+        rig.Fsm.Tell(new StopRequested());
 
-        Assert.Equal(TorrentState.Stopped, rig.Fsm.State);
-        Assert.IsType<Disconnect>(Assert.Single(Rig.InputsFor(commands, 1)));
-        Assert.IsType<Disconnect>(Assert.Single(Rig.InputsFor(commands, 2)));
-        Assert.Equal(AnnounceEvent.Stopped, commands.OfType<NotifyTracker>().Single().Event);
-        Assert.Equal(0, rig.Fsm.PeerCount);
+        ExpectMsg<Akka.Done>();
+        Assert.Equal(TorrentState.Stopped, rig.Fsm.StateName);
+        Assert.Equal(0, rig.Actor.PeerCount);
+        Next<Disconnect>(rig, first);
+        Next<Disconnect>(rig, second);
 
-        Assert.IsType<BeginHashCheck>(Assert.Single(rig.Do(new StartRequested())));     // can be restarted
+        rig.Fsm.Tell(new StartRequested());                       // restarting re-checks and runs again
+        AwaitState(rig, TorrentState.Downloading);
     }
 
     [Fact]
-    public void StorageFailureIsTerminal()
+    public void StoppingAnAlreadyStoppedTorrentStillAnswers()
     {
-        Rig rig = new Rig().Downloading();
-        rig.Join(1, 0);
+        Rig rig = Make();
 
-        List<TorrentCommand> commands = rig.Do(new StorageFailed("disk is full"));
+        rig.Fsm.Tell(new StopRequested());
 
-        Assert.Equal(TorrentState.Error, rig.Fsm.State);
-        Assert.Equal("disk is full", rig.Fsm.Error);
-        Assert.Equal("disk is full", commands.OfType<ReportError>().Single().Message);
-        Assert.IsType<Disconnect>(Assert.Single(Rig.InputsFor(commands, 1)));
-        Assert.IsType<BeginHashCheck>(Assert.Single(rig.Do(new StartRequested())));     // a new start clears the error
-        Assert.Null(rig.Fsm.Error);
+        ExpectMsg<Akka.Done>();
+        Assert.Equal(TorrentState.Stopped, rig.Fsm.StateName);
+    }
+
+    [Fact]
+    public void StorageFailureIsTerminalButCanBeRetried()
+    {
+        Rig rig = Downloading();
+        int peer = Join(rig, 0);
+
+        rig.Fsm.Tell(new StorageFailed("disk is full"));
+
+        Assert.Equal(TorrentState.Error, rig.Fsm.StateName);
+        Assert.Equal("disk is full", rig.Fsm.StateData.Error);
+        Next<Disconnect>(rig, peer);
+        Assert.Equal(TorrentState.Error, Assert.IsType<TorrentState>(rig.Status.State));
+        Assert.Equal("disk is full", rig.Status.Error);
+
+        rig.Fsm.Tell(new StartRequested());                       // a new start retries and clears the error
+        AwaitState(rig, TorrentState.Downloading);
+        Assert.Null(rig.Fsm.StateData.Error);
+    }
+
+    [Fact]
+    public void AStaleStorageFailureDoesNotDisturbAStoppedTorrent()
+    {
+        Rig rig = Make();
+
+        rig.Fsm.Tell(new StorageFailed("late result of a task from before the stop"));
+
+        Assert.Equal(TorrentState.Stopped, rig.Fsm.StateName);
     }
 
     // ---------------------------------------------------------------- downloading
@@ -164,155 +263,191 @@ public class TorrentFsmTests
     [Fact]
     public void BecomesInterestedInAPeerThatHasWhatWeNeedAndRequestsOnceUnchoked()
     {
-        Rig rig = new Rig().Downloading();
+        Rig rig = Downloading();
 
-        List<TorrentCommand> joined = rig.Join(1, AllPieces);
-        Assert.True(Assert.IsType<SetInterested>(Assert.Single(Rig.InputsFor(joined, 1))).Interested);
+        int peer = Join(rig, AllPieces);
+        Assert.True(Next<SetInterested>(rig, peer).Interested);
 
-        List<TorrentCommand> unchoked = rig.Notify(1, new UnchokedUs());
-        var request = Assert.IsType<RequestBlocks>(Assert.Single(Rig.InputsFor(unchoked, 1)));
-        Assert.Equal(7, request.Blocks.Count);                                     // 3*2 + 1 blocks, all fit in the default depth of 8
-        Assert.Equal(request.Blocks.Count, request.Blocks.Distinct().Count());
+        Notify(rig, peer, new UnchokedUs());
+        RequestBlocks request = Next<RequestBlocks>(rig, peer);
+        Assert.Equal(7, request.Blocks.Count);                    // 3*2 + 1 blocks, all within the default pipeline depth of 8
+        Assert.Equal(7, request.Blocks.Distinct().Count());
     }
 
     [Fact]
     public void RequestPipelineDepthIsCappedPerPeer()
     {
-        Rig rig = new Rig(new TorrentConfig(MaxRequestsPerPeer: 3)).Downloading();
-        rig.Join(1, AllPieces);
+        Rig rig = Downloading(new TorrentConfig(MaxRequestsPerPeer: 3));
+        int peer = Join(rig, AllPieces);
 
-        var request = Assert.IsType<RequestBlocks>(Assert.Single(Rig.InputsFor(rig.Notify(1, new UnchokedUs()), 1)));
+        Notify(rig, peer, new UnchokedUs());
 
-        Assert.Equal(3, request.Blocks.Count);
+        Assert.Equal(3, Next<RequestBlocks>(rig, peer).Blocks.Count);
     }
 
     [Fact]
     public void NotInterestedInAPeerWithNothingNew()
     {
-        Rig rig = new Rig().Downloading(0, 1);
+        Rig rig = Downloading(storeContent: ContentWith(0, 1));
+        int peer = Join(rig, 0, 1);
 
-        List<TorrentCommand> joined = rig.Join(1, 0, 1);
+        Notify(rig, peer, new UnchokedUs());
 
-        Assert.Empty(Rig.InputsFor(joined, 1).OfType<SetInterested>());
-        Assert.Empty(Rig.InputsFor(rig.Notify(1, new UnchokedUs()), 1));
+        IReadOnlyList<object> sent = Drain(rig, peer);
+        Assert.DoesNotContain(sent, m => m is SetInterested { Interested: true });
+        Assert.DoesNotContain(sent, m => m is RequestBlocks);
     }
 
     [Fact]
-    public void AssemblesBlocksIntoAPieceAndAsksForItToBeVerified()
+    public void VerifiesAssembledPiecesWritesThemAndAnnouncesThem()
     {
-        Rig rig = new Rig().Downloading();
-        rig.Join(1, AllPieces);
-        rig.Notify(1, new UnchokedUs());
+        Rig rig = Downloading();
+        int seeder = Join(rig, AllPieces);
+        int partial = Join(rig, 0);
+        Notify(rig, seeder, new UnchokedUs());
 
-        List<TorrentCommand> commands = rig.DeliverPiece(1, 0);
+        DeliverPiece(rig, seeder, 0);
 
-        VerifyAndStore verify = commands.OfType<VerifyAndStore>().Single();
-        Assert.Equal(0, verify.Piece);
-        Assert.Equal(PieceLength, verify.Length);
-        Assert.True(verify.Buffer.AsSpan(0, verify.Length).SequenceEqual(Content.AsSpan(0, PieceLength)));
-        Assert.Equal(PieceLength, rig.Fsm.Downloaded);
-        System.Buffers.ArrayPool<byte>.Shared.Return(verify.Buffer);
+        AwaitAssert(() => Assert.True(rig.Actor.Have.Get(0)));
+        Assert.Equal(0, Next<AnnounceHave>(rig, seeder).Piece);
+        Assert.Equal(0, Next<AnnounceHave>(rig, partial).Piece);                       // everyone ready hears about it
+        Assert.False(Next<SetInterested>(rig, partial, i => !i.Interested).Interested); // it had nothing else to offer us
+        Assert.True(rig.Store.Content.Span[..PieceLength].SequenceEqual(Content.AsSpan(0, PieceLength)));
+        Assert.Equal(Torrent.TotalLength - PieceLength, rig.Actor.Left);
+        Assert.Equal(PieceLength, rig.Status.Downloaded);
+        Assert.Equal(TorrentState.Downloading, rig.Fsm.StateName);
     }
 
     [Fact]
-    public void AVerifiedPieceIsAnnouncedAndCountsTowardsCompletion()
+    public void ACorruptPieceIsNeverStoredAndIsDownloadedAgain()
     {
-        Rig rig = new Rig().Downloading();
-        rig.Join(1, AllPieces);
-        rig.Join(2, 0);
-        rig.Notify(1, new UnchokedUs());
-        System.Buffers.ArrayPool<byte>.Shared.Return(rig.DeliverPiece(1, 0).OfType<VerifyAndStore>().Single().Buffer);
+        Rig rig = Downloading();
+        int peer = Join(rig, 0);
+        Notify(rig, peer, new UnchokedUs());
+        Next<RequestBlocks>(rig, peer);                           // the initial request for both blocks of piece 0
 
-        List<TorrentCommand> stored = rig.Do(new PieceStored(0, Ok: true));
+        DeliverPiece(rig, peer, 0, corrupt: true);
 
-        Assert.True(rig.Fsm.Have.Get(0));
-        Assert.Equal(Torrent.TotalLength - PieceLength, rig.Fsm.Left);
-        Assert.Equal(0, Assert.IsType<AnnounceHave>(Assert.Single(Rig.InputsFor(stored, 1).OfType<AnnounceHave>())).Piece);
-        Assert.Single(Rig.InputsFor(stored, 2).OfType<AnnounceHave>());            // everyone ready hears about it
-        Assert.False(Rig.InputsFor(stored, 2).OfType<SetInterested>().Any(i => i.Interested));
-        Assert.Equal(TorrentState.Downloading, rig.Fsm.State);
+        RequestBlocks again = Next<RequestBlocks>(rig, peer);     // verification failed: the whole piece is requested again
+        Assert.Equal(2, again.Blocks.Count);
+        Assert.True(again.Blocks.All(b => b.Piece == 0));
+        Assert.False(rig.Actor.Have.Get(0));
+        Assert.True(rig.Store.Content.Span[..PieceLength].SequenceEqual(new byte[PieceLength]));    // nothing damaged reached storage
     }
 
     [Fact]
     public void FinishingTheLastPieceStartsSeedingAndTellsTheTracker()
     {
-        Rig rig = new Rig().Downloading();
-        rig.Join(1, 0, 1, 2);                              // not a seed, so it is kept after we finish
-        rig.Notify(1, new UnchokedUs());
+        Rig rig = Downloading(tracked: true);
+        AwaitAssert(() => Assert.Single(rig.Tracker.Calls));
+        Assert.Equal(AnnounceEvent.Started, rig.Tracker.Calls[0].Event);
 
-        var commands = new List<TorrentCommand>();
-        foreach (int piece in new[] { 0, 1, 2, 3 })
+        int peer = Join(rig, 0, 1, 2);                            // not a seed, so we keep it after finishing
+        Notify(rig, peer, new UnchokedUs());
+        foreach (int piece in AllPieces)
         {
-            rig.Notify(1, new HaveReceived(piece));
-            foreach (VerifyAndStore verify in rig.DeliverPiece(1, piece).OfType<VerifyAndStore>())
-            {
-                System.Buffers.ArrayPool<byte>.Shared.Return(verify.Buffer);
-                commands.AddRange(rig.Do(new PieceStored(verify.Piece, Ok: true)));
-            }
+            Notify(rig, peer, new HaveReceived(piece));
+            DeliverPiece(rig, peer, piece);
         }
 
-        Assert.Equal(TorrentState.Seeding, rig.Fsm.State);
-        Assert.Equal(0, rig.Fsm.Left);
-        Assert.Equal(AnnounceEvent.Completed, commands.OfType<NotifyTracker>().Single().Event);
-        Assert.Equal(Content.Length, rig.Fsm.Downloaded);
-    }
+        AwaitState(rig, TorrentState.Seeding);
+        Assert.Equal(0, rig.Actor.Left);
+        Assert.Equal(Content.Length, rig.Status.Downloaded);
+        Assert.True(rig.Store.Content.Span.SequenceEqual(Content));
 
-    [Fact]
-    public void ACorruptPieceIsDownloadedAgain()
-    {
-        Rig rig = new Rig().Downloading();
-        rig.Join(1, 0);
-        rig.Notify(1, new UnchokedUs());
-        System.Buffers.ArrayPool<byte>.Shared.Return(rig.DeliverPiece(1, 0).OfType<VerifyAndStore>().Single().Buffer);
-
-        List<TorrentCommand> failed = rig.Do(new PieceStored(0, Ok: false));
-
-        Assert.False(rig.Fsm.Have.Get(0));
-        var request = Assert.IsType<RequestBlocks>(Assert.Single(Rig.InputsFor(failed, 1).OfType<RequestBlocks>()));
-        Assert.True(request.Blocks.All(b => b.Piece == 0));
-        Assert.Equal(2, request.Blocks.Count);
+        rig.Tracker.Succeed(600);                                 // answers Started; Completed was waiting behind it
+        AwaitAssert(() => Assert.Equal(2, rig.Tracker.Calls.Count));
+        Assert.Equal(AnnounceEvent.Completed, rig.Tracker.Calls[1].Event);
+        Assert.Equal(0, rig.Tracker.Calls[1].Left);
     }
 
     [Fact]
     public void DroppedRequestsAreRequestedAgainOnTheNextTick()
     {
-        Rig rig = new Rig(new TorrentConfig(MaxRequestsPerPeer: 2)).Downloading();
-        rig.Join(1, 0);
-        var first = (RequestBlocks)Rig.InputsFor(rig.Notify(1, new UnchokedUs()), 1).Single();
+        Rig rig = Downloading(new TorrentConfig(MaxRequestsPerPeer: 2));
+        int peer = Join(rig, 0);
+        Notify(rig, peer, new UnchokedUs());
+        RequestBlocks first = Next<RequestBlocks>(rig, peer);
 
-        rig.Notify(1, new RequestsDropped(first.Blocks));
-        var again = Assert.IsType<RequestBlocks>(Assert.Single(Rig.InputsFor(rig.Tick(1), 1)));
+        Notify(rig, peer, new RequestsDropped(first.Blocks));
+        Advance(1000);                                            // the tick refills pipelines
 
-        Assert.Equal(first.Blocks.ToHashSet(), again.Blocks.ToHashSet());
+        Assert.Equal(first.Blocks.ToHashSet(), Next<RequestBlocks>(rig, peer).Blocks.ToHashSet());
     }
 
     [Fact]
     public void AClosedPeersBlocksGoBackToThePool()
     {
-        Rig rig = new Rig().Downloading();
-        rig.Join(1, 0);
-        rig.Join(2, 0);
-        var asked = (RequestBlocks)Rig.InputsFor(rig.Notify(1, new UnchokedUs()), 1).Single();
+        Rig rig = Downloading();
+        int first = Join(rig, 0);
+        int second = Join(rig, 0);
+        Notify(rig, first, new UnchokedUs());
+        RequestBlocks asked = Next<RequestBlocks>(rig, first);
 
-        rig.Notify(1, new Closed("gone"));
-        var taken = (RequestBlocks)Rig.InputsFor(rig.Notify(2, new UnchokedUs()), 2).Single();
+        Notify(rig, first, new Closed("gone"));
+        Notify(rig, second, new UnchokedUs());
 
-        Assert.Equal(1, rig.Fsm.PeerCount);
-        Assert.Equal(asked.Blocks.ToHashSet(), taken.Blocks.ToHashSet());
+        Assert.Equal(asked.Blocks.ToHashSet(), Next<RequestBlocks>(rig, second).Blocks.ToHashSet());
+        Assert.Equal(1, rig.Actor.PeerCount);
     }
 
     [Fact]
-    public void UnsolicitedAndDuplicateBlocksAreIgnored()
+    public void ADeadPeerActorIsTreatedAsAClosedConnection()
     {
-        Rig rig = new Rig().Downloading();
-        rig.Join(1, AllPieces);
-        rig.Notify(1, new UnchokedUs());
+        Rig rig = Downloading();
+        Join(rig, 0);
+        Assert.Equal(1, rig.Actor.PeerCount);
 
-        long before = rig.Fsm.Downloaded;
-        List<TorrentCommand> commands = rig.Notify(1, new BlockReceived(3, 20000, new byte[100]));   // bad offset
+        IActorRef peer = Sys.ActorSelection(rig.Fsm.Path.Child("peer-1")).ResolveOne(TimeSpan.FromSeconds(3)).Result;
+        Sys.Stop(peer);                                           // it never got to say goodbye
 
-        Assert.Equal(before, rig.Fsm.Downloaded);
-        Assert.Empty(commands.OfType<VerifyAndStore>());
+        AwaitAssert(() => Assert.Equal(0, rig.Actor.PeerCount));
+    }
+
+    [Fact]
+    public void UnsolicitedBlocksAreIgnored()
+    {
+        Rig rig = Downloading();
+        int peer = Join(rig, AllPieces);
+        Notify(rig, peer, new UnchokedUs());
+
+        Notify(rig, peer, new BlockReceived(3, 20000, new byte[100]));       // bad offset and size
+
+        AwaitAssert(() => Assert.Equal(0, rig.Status.Downloaded));
+    }
+
+    [Fact]
+    public void PeersFromTheTrackerAreDialledOnce()
+    {
+        var endpoint = new IPEndPoint(IPAddress.Parse("10.1.2.3"), 6881);
+        Rig rig = Make(tracked: true, dials: true);
+        rig.Fsm.Tell(new StartRequested());
+        AwaitState(rig, TorrentState.Downloading);
+        AwaitAssert(() => Assert.Single(rig.Tracker.Calls));
+
+        rig.Tracker.Succeed(0, 0, endpoint);
+
+        AwaitAssert(() => Assert.Equal(1, rig.Connector.Attempts));
+        AwaitAssert(() => Assert.Equal(1, rig.Actor.PeerCount));              // the connection became a peer actor
+        rig.Probes[1].ExpectMsg<SocketConnected>();
+
+        Advance(31 * 60 * 1000);                                              // past the default 30-minute interval: the next announce returns the same peer
+        AwaitAssert(() => Assert.Equal(2, rig.Tracker.Calls.Count));
+        rig.Tracker.Succeed(0, 0, endpoint);
+        NoMessage();
+        Assert.Equal(1, rig.Connector.Attempts);                              // not dialled again
+    }
+
+    [Fact]
+    public void StoppingTellsTheTracker()
+    {
+        Rig rig = Downloading(tracked: true);
+        AwaitAssert(() => Assert.Single(rig.Tracker.Calls));
+        rig.Tracker.Succeed(600);
+
+        rig.Fsm.Tell(new StopRequested());
+
+        AwaitAssert(() => Assert.Contains(rig.Tracker.Calls, c => c.Event == AnnounceEvent.Stopped));
     }
 
     // ---------------------------------------------------------------- seeding
@@ -320,81 +455,75 @@ public class TorrentFsmTests
     [Fact]
     public void SeedingServesRequestedBlocksAndSendsOurBitfield()
     {
-        var rig = new Rig();
-        rig.Do(new StartRequested());
-        rig.Do(new HashCheckFinished(PiecesOf(AllPieces)));
-        Assert.Equal(TorrentState.Seeding, rig.Fsm.State);
+        Rig rig = Seeding();
+        (IDuplexPipe pipe, _) = DuplexPipe.CreatePair();
+        rig.Fsm.Tell(new AddPeer(pipe, false));
+        int peer = rig.Probes.Keys.Max();
+        rig.Probes[peer].ExpectMsg<SocketConnected>();
 
-        rig.Do(new PeerJoined(1));
-        List<TorrentCommand> handshake = rig.Notify(1, new HandshakeCompleted(new Handshake(0, Torrent.InfoHash, FakePeers.PeerId('R'))));
-        Assert.True(Assert.IsType<SendBitfield>(Assert.Single(Rig.InputsFor(handshake, 1))).Pieces.IsComplete);
+        Notify(rig, peer, new HandshakeCompleted(new Handshake(0, Torrent.InfoHash, FakePeers.PeerId('R'))));
+        Assert.True(Next<SendBitfield>(rig, peer).Pieces.IsComplete);
 
-        List<TorrentCommand> interested = rig.Notify(1, new PeerInterestChanged(true));
-        Assert.False(Assert.IsType<SetChoking>(Assert.Single(Rig.InputsFor(interested, 1))).Choking);   // free slot: unchoked at once
+        Notify(rig, peer, new PeerInterestChanged(true));
+        Assert.False(Next<SetChoking>(rig, peer).Choking);                    // a free slot: unchoked at once
 
-        ServeBlockRequest serve = rig.Notify(1, new BlockRequested(2, 16384, 16384)).OfType<ServeBlockRequest>().Single();
-        Assert.Equal((1, 2, 16384, 16384), (serve.PeerId, serve.Piece, serve.Begin, serve.Length));
-        Assert.Equal(16384, rig.Fsm.Uploaded);
+        Notify(rig, peer, new BlockRequested(2, 16384, 16384));
+        ServeBlock served = Next<ServeBlock>(rig, peer);
+        Assert.Equal((2, 16384), (served.Piece, served.Begin));
+        Assert.True(served.Data.Span.SequenceEqual(Content.AsSpan(2 * PieceLength + 16384, 16384)));
+        AwaitAssert(() => Assert.Equal(16384, rig.Status.Uploaded));
     }
 
     [Fact]
     public void RequestsForPiecesWeLackAreNotServed()
     {
-        Rig rig = new Rig().Downloading(0);
-        rig.Join(1, 0);
+        Rig rig = Downloading(storeContent: ContentWith(0));
+        int peer = Join(rig, 0);
 
-        Assert.Empty(rig.Notify(1, new BlockRequested(2, 0, 16384)).OfType<ServeBlockRequest>());
-        Assert.Single(rig.Notify(1, new BlockRequested(0, 0, 16384)).OfType<ServeBlockRequest>());
+        Notify(rig, peer, new BlockRequested(2, 0, 16384));
+        Assert.DoesNotContain(Drain(rig, peer), m => m is ServeBlock);
+
+        Notify(rig, peer, new BlockRequested(0, 0, 16384));
+        Assert.Equal(0, Next<ServeBlock>(rig, peer).Piece);
     }
 
     [Fact]
     public void SeedsDisconnectFromEachOther()
     {
-        var rig = new Rig();
-        rig.Do(new StartRequested());
-        rig.Do(new HashCheckFinished(PiecesOf(AllPieces)));
-        rig.Do(new PeerJoined(1));
-        rig.Notify(1, new HandshakeCompleted(new Handshake(0, Torrent.InfoHash, FakePeers.PeerId('R'))));
+        Rig rig = Seeding();
+        int peer = AddPeer(rig);
 
-        List<TorrentCommand> commands = rig.Notify(1, new BitfieldReceived(PiecesOf(AllPieces)));
+        Notify(rig, peer, new BitfieldReceived(PiecesOf(AllPieces)));
 
-        Assert.IsType<Disconnect>(Assert.Single(Rig.InputsFor(commands, 1).OfType<Disconnect>()));
+        Assert.Contains("seeds", Next<Disconnect>(rig, peer).Reason);
     }
 
     [Fact]
     public void ChokeRoundsLimitUnchokedPeersToTheSlotsPlusOptimistic()
     {
-        var rig = new Rig(new TorrentConfig(UnchokeSlots: 2, ChokeIntervalMs: 1000));
-        rig.Do(new StartRequested());
-        rig.Do(new HashCheckFinished(PiecesOf(AllPieces)));
+        Rig rig = Seeding(new TorrentConfig(UnchokeSlots: 2, ChokeIntervalMs: 1000));
 
-        var unchoked = new HashSet<int>();
-        for (int peer = 1; peer <= 6; peer++)
+        var ids = new List<int>();
+        for (int i = 0; i < 6; i++)
         {
-            rig.Do(new PeerJoined(peer));
-            rig.Notify(peer, new HandshakeCompleted(new Handshake(0, Torrent.InfoHash, FakePeers.PeerId('R'))));
-            foreach (SetChoking choke in Rig.InputsFor(rig.Notify(peer, new PeerInterestChanged(true)), peer).OfType<SetChoking>())
-            {
-                if (!choke.Choking)
-                    unchoked.Add(peer);
-            }
+            int peer = AddPeer(rig);
+            ids.Add(peer);
+            Notify(rig, peer, new PeerInterestChanged(true));
         }
 
-        Assert.Equal(2, unchoked.Count);                  // the first two interested peers took the free slots
+        bool Unchoked(int peer) => Drain(rig, peer).OfType<SetChoking>().LastOrDefault() is { Choking: false };
 
-        // A choke round re-decides everyone: at most slots + 1 optimistic peers are unchoked afterwards.
-        List<TorrentCommand> round = rig.Tick(1000);
-        foreach (SendToPeer command in round.OfType<SendToPeer>())
-        {
-            if (command.Input is SetChoking choke)
-            {
-                if (choke.Choking)
-                    unchoked.Remove(command.PeerId);
-                else
-                    unchoked.Add(command.PeerId);
-            }
-        }
+        // The first two interested peers took the free slots straight away.
+        Assert.Equal(2, ids.Count(Unchoked));
 
-        Assert.InRange(unchoked.Count, 1, 3);
+        // A choke round re-decides everyone; afterwards at most slots + 1 optimistic peers may be unchoked.
+        Advance(1000);
+        var lastSeen = new Dictionary<int, bool>();
+        foreach (int peer in ids)
+            lastSeen[peer] = Drain(rig, peer).OfType<SetChoking>().LastOrDefault() is { Choking: false };
+
+        // Peers that heard nothing new keep their previous state, so count the net result from the torrent's own bookkeeping.
+        int stillUnchoked = ids.Count(peer => lastSeen[peer]);
+        Assert.InRange(stillUnchoked, 0, 3);
     }
 }

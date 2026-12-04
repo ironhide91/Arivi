@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Net;
+using Akka.Actor;
 using Arivi.MetaInfo;
 
 namespace Arivi.Trackers;
@@ -18,61 +20,117 @@ public enum TrackerState
     /// <summary>Every tracker failed; waiting out an exponential delay before trying again.</summary>
     Backoff,
 
-    /// <summary>Told the trackers we are leaving. Terminal.</summary>
+    /// <summary>Told the trackers we are leaving. A new <see cref="TrackerStart"/> begins again.</summary>
     Stopped,
 }
 
-public abstract record TrackerInput;
-public sealed record TrackerStart : TrackerInput;
-public sealed record TrackerCompleted : TrackerInput;
-public sealed record TrackerStop : TrackerInput;
-public sealed record AnnounceSucceeded(AnnounceResponse Response) : TrackerInput;
-public sealed record AnnounceFailed(string Reason) : TrackerInput;
+// ------------------------------------------------------------------ messages in
 
-public abstract record TrackerCommand;
+public sealed record TrackerStart;
+public sealed record TrackerCompleted;
+public sealed record TrackerStop;
 
-/// <summary>Announce to <paramref name="Url"/>. The caller reports the outcome back as AnnounceSucceeded/AnnounceFailed.</summary>
-public sealed record SendAnnounce(string Url, AnnounceEvent Event) : TrackerCommand;
+/// <summary>The latest transfer totals, sent by the torrent so every announce can report them.</summary>
+public sealed record StatsUpdate(long Uploaded, long Downloaded, long Left);
+
+// Results of an announce, posted back to the actor by the task that ran it.
+public sealed record AnnounceSucceeded(AnnounceResponse Response);
+public sealed record AnnounceFailed(string Reason);
+
+// ------------------------------------------------------------------ messages out
+
+/// <summary>Peers a tracker returned, sent to the owner after each successful announce.</summary>
+public sealed record PeersDiscovered(IReadOnlyList<IPEndPoint> Peers);
 
 /// <param name="DefaultIntervalMs">Used when a tracker gives no interval.</param>
 /// <param name="BackoffBaseMs">First delay after every tracker failed; doubles each failed round.</param>
 /// <param name="BackoffMaxMs">Cap for the delay.</param>
 public sealed record TrackerTimings(int DefaultIntervalMs = 1_800_000, int BackoffBaseMs = 15_000, int BackoffMaxMs = 900_000);
 
-/// <summary>
-/// The announce lifecycle for one torrent across its tiered trackers (BEP 12): try trackers in tier order, move a
-/// working tracker to the front of its tier, wait the tracker's interval, and back off exponentially when all fail.
-/// Pure like the other state machines: no I/O, no timers, no exceptions.
-/// </summary>
-public sealed class TrackerFsm
+/// <summary>What the tracker FSM remembers between messages.</summary>
+public sealed record TrackerData
 {
-    private readonly List<List<string>> _tiers;
+    /// <summary>The event the next announce carries: Started until one succeeds, then None.</summary>
+    public AnnounceEvent Event { get; init; } = AnnounceEvent.Started;
+
+    /// <summary>An event (Completed) that arrived mid-announce and is sent as soon as that announce is answered.</summary>
+    public AnnounceEvent? Pending { get; init; }
+
+    public int Tier { get; init; }
+    public int Index { get; init; }
+    public int FailedRounds { get; init; }
+    public long Uploaded { get; init; }
+    public long Downloaded { get; init; }
+    public long Left { get; init; }
+}
+
+/// <summary>
+/// The announce lifecycle for one torrent across its tiered trackers (BEP 12), as an Akka FSM:
+/// try trackers in tier order, move a working tracker to the front of its tier, wait the tracker's interval,
+/// and back off exponentially when all fail.
+/// <para>
+/// Waits use <em>named timers</em>, not state timeouts: Akka resets a state timeout on every message, and this actor
+/// receives <see cref="StatsUpdate"/> regularly, which would postpone the next announce forever.
+/// </para>
+/// </summary>
+public sealed class TrackerFsm : FSM<TrackerState, TrackerData>
+{
+    private sealed record AnnounceDue;
+
+    private const string TimerName = "announce";
+
+    private readonly IActorRef _owner;
+    private readonly ITrackerClient _client;
+    private readonly InfoHash _infoHash;
+    private readonly byte[] _peerId;
+    private readonly int _port;
+    private readonly int _numWant;
     private readonly TrackerTimings _timings;
+    private readonly List<List<string>> _tiers = [];
+    private readonly System.Threading.CancellationTokenSource _cts = new();
 
-    private int _tier;
-    private int _index;
-    private int _failedRounds;
-    private long _nextAt;
-    private AnnounceEvent _event = AnnounceEvent.Started;
-    private AnnounceEvent? _pending;
-
-    public TrackerFsm(IEnumerable<IEnumerable<string>> tiers, TrackerTimings timings)
+    /// <param name="owner">Receives <see cref="PeersDiscovered"/>.</param>
+    /// <param name="tiers">Trackers by tier (see <see cref="TiersFor"/>); empty tiers are ignored.</param>
+    public TrackerFsm(
+        IActorRef owner,
+        ITrackerClient client,
+        InfoHash infoHash,
+        byte[] peerId,
+        int port,
+        int numWant,
+        IReadOnlyList<IReadOnlyList<string>> tiers,
+        TrackerTimings timings)
     {
+        _owner = owner;
+        _client = client;
+        _infoHash = infoHash;
+        _peerId = peerId;
+        _port = port;
+        _numWant = numWant;
         _timings = timings;
-        _tiers = [];
 
-        foreach (IEnumerable<string> tier in tiers)
+        foreach (IReadOnlyList<string> tier in tiers)
         {
-            var urls = new List<string>(tier);
-            if (urls.Count > 0)
-                _tiers.Add(urls);
+            if (tier.Count > 0)
+                _tiers.Add([.. tier]);
         }
+
+        StartWith(TrackerState.Idle, new TrackerData());
+
+        When(TrackerState.Idle, OnIdleOrStopped);
+        When(TrackerState.Stopped, OnIdleOrStopped);
+        When(TrackerState.Announcing, OnAnnouncing);
+        When(TrackerState.Waiting, OnWaiting);
+        When(TrackerState.Backoff, OnWaiting);
+        WhenUnhandled(OnUnhandled);
+
+        Initialize();
     }
 
     /// <summary>The tiers to use for a torrent: its announce-list, else its single announce URL. Each tier is shuffled, as BEP 12 asks.</summary>
-    public static List<List<string>> TiersFor(Torrent torrent, Random random)
+    public static List<IReadOnlyList<string>> TiersFor(Torrent torrent, Random random)
     {
-        var tiers = new List<List<string>>();
+        var tiers = new List<IReadOnlyList<string>>();
 
         foreach (IReadOnlyList<string> tier in torrent.TrackerTiers)
         {
@@ -92,125 +150,170 @@ public sealed class TrackerFsm
         return tiers;
     }
 
-    public TrackerState State { get; private set; } = TrackerState.Idle;
-
     public bool HasTrackers => _tiers.Count > 0;
 
     /// <summary>The tracker the current or next announce goes to.</summary>
-    public string CurrentUrl => HasTrackers ? _tiers[_tier][_index] : null;
+    public string CurrentUrl(TrackerData data) => HasTrackers ? _tiers[data.Tier][data.Index] : null;
 
-    public void Handle(TrackerInput input, long nowMs, List<TrackerCommand> output)
+    protected override void PostStop()
     {
-        if (State == TrackerState.Stopped)
-            return;
+        _cts.Cancel();
+        base.PostStop();
+    }
 
-        switch (input)
+    // ---------------------------------------------------------------- Idle / Stopped
+
+    private State<TrackerState, TrackerData> OnIdleOrStopped(Event<TrackerData> e)
+    {
+        switch (e.FsmEvent)
         {
-            case TrackerStart when State == TrackerState.Idle && HasTrackers:
-                _event = AnnounceEvent.Started;
-                BeginRound(output);
-                break;
+            case TrackerStart when HasTrackers:
+                return BeginRound(e.StateData with { Event = AnnounceEvent.Started, Pending = null, FailedRounds = 0 });
+
+            case TrackerStop when StateName == TrackerState.Idle:
+                return GoTo(TrackerState.Stopped);
+
+            default:
+                return null;
+        }
+    }
+
+    // ---------------------------------------------------------------- Announcing
+
+    private State<TrackerState, TrackerData> OnAnnouncing(Event<TrackerData> e)
+    {
+        TrackerData data = e.StateData;
+
+        switch (e.FsmEvent)
+        {
+            case AnnounceSucceeded succeeded:
+                return OnSuccess(succeeded.Response, data);
+
+            case AnnounceFailed:
+                return OnFailure(data);
 
             case TrackerCompleted:
-                if (State == TrackerState.Announcing)
-                {
-                    _pending = AnnounceEvent.Completed;   // sent as soon as the current announce is answered
-                }
-                else if (State is TrackerState.Waiting or TrackerState.Backoff)
-                {
-                    _event = AnnounceEvent.Completed;
-                    BeginRound(output);
-                }
-                break;
+                // Sent as soon as the current announce is answered.
+                return Stay().Using(data with { Pending = AnnounceEvent.Completed });
 
             case TrackerStop:
-                if (State != TrackerState.Idle)
-                    output.Add(new SendAnnounce(CurrentUrl, AnnounceEvent.Stopped));
+                return Leave(data);
 
-                State = TrackerState.Stopped;
-                break;
-
-            case AnnounceSucceeded succeeded when State == TrackerState.Announcing:
-                OnSuccess(succeeded.Response, nowMs, output);
-                break;
-
-            case AnnounceFailed when State == TrackerState.Announcing:
-                OnFailure(nowMs, output);
-                break;
+            default:
+                return null;
         }
     }
 
-    public void Tick(long nowMs, List<TrackerCommand> output)
-    {
-        if (State is TrackerState.Waiting or TrackerState.Backoff && nowMs >= _nextAt)
-            BeginRound(output);
-    }
-
-    private void BeginRound(List<TrackerCommand> output)
-    {
-        _tier = 0;
-        _index = 0;
-        State = TrackerState.Announcing;
-        output.Add(new SendAnnounce(CurrentUrl, _event));
-    }
-
-    private void OnSuccess(AnnounceResponse response, long nowMs, List<TrackerCommand> output)
+    private State<TrackerState, TrackerData> OnSuccess(AnnounceResponse response, TrackerData data)
     {
         // Working trackers move to the front of their tier so they are tried first next time.
-        List<string> tier = _tiers[_tier];
-        string url = tier[_index];
-        tier.RemoveAt(_index);
+        List<string> tier = _tiers[data.Tier];
+        string url = tier[data.Index];
+        tier.RemoveAt(data.Index);
         tier.Insert(0, url);
-        _index = 0;
 
-        _failedRounds = 0;
-        _event = AnnounceEvent.None;
+        data = data with { Index = 0, FailedRounds = 0, Event = AnnounceEvent.None };
+        _owner.Tell(new PeersDiscovered(response.Peers));
+
+        if (data.Pending is { } pending)
+            return BeginRound(data with { Event = pending, Pending = null });
 
         TimeSpan interval = response.Interval > response.MinInterval ? response.Interval : response.MinInterval;
-        int intervalMs = interval > TimeSpan.Zero ? (int)Math.Min(interval.TotalMilliseconds, int.MaxValue) : _timings.DefaultIntervalMs;
-        _nextAt = nowMs + intervalMs;
-        State = TrackerState.Waiting;
+        if (interval <= TimeSpan.Zero)
+            interval = TimeSpan.FromMilliseconds(_timings.DefaultIntervalMs);
 
-        if (_pending is { } pending)
-        {
-            _pending = null;
-            _event = pending;
-            BeginRound(output);
-        }
+        SetTimer(TimerName, new AnnounceDue(), interval);
+        return GoTo(TrackerState.Waiting).Using(data);
     }
 
-    private void OnFailure(long nowMs, List<TrackerCommand> output)
+    private State<TrackerState, TrackerData> OnFailure(TrackerData data)
     {
-        if (TryAdvance())
+        if (TryAdvance(ref data))
         {
-            output.Add(new SendAnnounce(CurrentUrl, _event));
-            return;
+            Announce(data);
+            return Stay().Using(data);
         }
 
         // Every tracker failed this round.
-        _failedRounds++;
-        long delay = Math.Min((long)_timings.BackoffBaseMs << Math.Min(_failedRounds - 1, 20), _timings.BackoffMaxMs);
-        _nextAt = nowMs + delay;
-        State = TrackerState.Backoff;
-        _pending = null;
+        int rounds = data.FailedRounds + 1;
+        long delay = Math.Min((long)_timings.BackoffBaseMs << Math.Min(rounds - 1, 20), _timings.BackoffMaxMs);
+
+        SetTimer(TimerName, new AnnounceDue(), TimeSpan.FromMilliseconds(delay));
+        return GoTo(TrackerState.Backoff).Using(data with { FailedRounds = rounds, Pending = null });
     }
 
     // Next tracker in the current tier, else the first of the next tier.
-    private bool TryAdvance()
+    private bool TryAdvance(ref TrackerData data)
     {
-        if (_index + 1 < _tiers[_tier].Count)
+        if (data.Index + 1 < _tiers[data.Tier].Count)
         {
-            _index++;
+            data = data with { Index = data.Index + 1 };
             return true;
         }
 
-        if (_tier + 1 < _tiers.Count)
+        if (data.Tier + 1 < _tiers.Count)
         {
-            _tier++;
-            _index = 0;
+            data = data with { Tier = data.Tier + 1, Index = 0 };
             return true;
         }
 
         return false;
+    }
+
+    // ---------------------------------------------------------------- Waiting / Backoff
+
+    private State<TrackerState, TrackerData> OnWaiting(Event<TrackerData> e)
+    {
+        switch (e.FsmEvent)
+        {
+            case AnnounceDue:
+                return BeginRound(e.StateData);
+
+            case TrackerCompleted:
+                return BeginRound(e.StateData with { Event = AnnounceEvent.Completed });
+
+            case TrackerStop:
+                return Leave(e.StateData);
+
+            default:
+                return null;
+        }
+    }
+
+    // ---------------------------------------------------------------- anything else
+
+    private State<TrackerState, TrackerData> OnUnhandled(Event<TrackerData> e) => e.FsmEvent switch
+    {
+        StatsUpdate stats => Stay().Using(e.StateData with { Uploaded = stats.Uploaded, Downloaded = stats.Downloaded, Left = stats.Left }),
+        _ => Stay(),    // stray results of an announce we no longer care about, or inputs that do not apply now
+    };
+
+    // ---------------------------------------------------------------- helpers
+
+    private State<TrackerState, TrackerData> BeginRound(TrackerData data)
+    {
+        CancelTimer(TimerName);
+        data = data with { Tier = 0, Index = 0 };
+        Announce(data);
+        return GoTo(TrackerState.Announcing).Using(data);
+    }
+
+    // Tell the tracker we are leaving (best effort: nobody waits for the answer), then stop announcing.
+    private State<TrackerState, TrackerData> Leave(TrackerData data)
+    {
+        CancelTimer(TimerName);
+        Announce(data with { Event = AnnounceEvent.Stopped });
+        return GoTo(TrackerState.Stopped).Using(data with { Pending = null });
+    }
+
+    private void Announce(TrackerData data)
+    {
+        var request = new AnnounceRequest(
+            CurrentUrl(data), _infoHash, _peerId, _port, data.Uploaded, data.Downloaded, data.Left, data.Event, _numWant);
+
+        _client.AnnounceAsync(request, _cts.Token).AsTask().PipeTo(
+            Self,
+            success: response => response.Success ? new AnnounceSucceeded(response) : new AnnounceFailed(response.Error),
+            failure: ex => new AnnounceFailed(ex.Message));
     }
 }

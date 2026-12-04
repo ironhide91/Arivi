@@ -1,191 +1,311 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using Akka.Actor;
+using Akka.TestKit;
+using Arivi.MetaInfo;
 using Arivi.Tests.Support;
 using Arivi.Trackers;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Arivi.Tests.Trackers;
 
-public class TrackerFsmTests
+public class TrackerFsmTests(ITestOutputHelper output) : ArivaTestKit(output)
 {
     private static readonly TrackerTimings Timings = new(DefaultIntervalMs: 60_000, BackoffBaseMs: 1000, BackoffMaxMs: 8000);
+    private static readonly Torrent Torrent = TestTorrents.Single(TestTorrents.Content(1000), 256);
 
-    private static TrackerFsm Make(params string[][] tiers) => new(tiers, Timings);
-
-    private static AnnounceResponse Ok(int intervalSeconds = 0, int minSeconds = 0) =>
-        new(true, null, TimeSpan.FromSeconds(intervalSeconds), TimeSpan.FromSeconds(minSeconds), []);
-
-    private static List<TrackerCommand> Feed(TrackerFsm fsm, TrackerInput input, long now = 0)
+    private sealed record Rig(TestFSMRef<TrackerFsm, TrackerState, TrackerData> Fsm, ScriptedTrackerClient Client)
     {
-        var commands = new List<TrackerCommand>();
-        fsm.Handle(input, now, commands);
-        return commands;
+        public TrackerState State => Fsm.StateName;
+        public IReadOnlyList<AnnounceRequest> Calls => Client.Calls;
+        public void Tell(object message) => Fsm.Tell(message);
     }
 
-    private static List<TrackerCommand> Tick(TrackerFsm fsm, long now)
+    private Rig Make(params string[][] tiers)
     {
-        var commands = new List<TrackerCommand>();
-        fsm.Tick(now, commands);
-        return commands;
+        var client = new ScriptedTrackerClient();
+        IActorRef owner = TestActor;
+        InfoHash infoHash = Torrent.InfoHash;
+        byte[] peerId = FakePeers.PeerId('T');
+        IReadOnlyList<IReadOnlyList<string>> tierList = tiers.Select(t => (IReadOnlyList<string>)t).ToList();
+
+        Props props = Props.Create(() => new TrackerFsm(owner, client, infoHash, peerId, 6881, 50, tierList, Timings));
+        return new Rig(new TestFSMRef<TrackerFsm, TrackerState, TrackerData>(Sys, props), client);
     }
 
-    private static SendAnnounce Only(List<TrackerCommand> commands) => Assert.IsType<SendAnnounce>(Assert.Single(commands));
+    // A response arrives on another thread (the announce task), so wait for the actor to take it in.
+    private void AwaitState(Rig rig, TrackerState state) => AwaitAssert(() => Assert.Equal(state, rig.State));
+    private void AwaitCalls(Rig rig, int count) => AwaitAssert(() => Assert.Equal(count, rig.Calls.Count));
 
     [Fact]
     public void StartsWithAStartedAnnounceToTheFirstTracker()
     {
-        TrackerFsm fsm = Make(["http://a"], ["http://b"]);
-        Assert.Equal(TrackerState.Idle, fsm.State);
+        Rig rig = Make(["http://a"], ["http://b"]);
+        Assert.Equal(TrackerState.Idle, rig.State);
 
-        SendAnnounce announce = Only(Feed(fsm, new TrackerStart()));
+        rig.Tell(new TrackerStart());
 
-        Assert.Equal(("http://a", AnnounceEvent.Started), (announce.Url, announce.Event));
-        Assert.Equal(TrackerState.Announcing, fsm.State);
+        Assert.Equal(TrackerState.Announcing, rig.State);
+        AwaitCalls(rig, 1);
+        Assert.Equal(("http://a", AnnounceEvent.Started), (rig.Calls[0].Url, rig.Calls[0].Event));
+        Assert.Equal(6881, rig.Calls[0].Port);
+        Assert.Equal(50, rig.Calls[0].NumWant);
     }
 
     [Fact]
     public void WithoutTrackersNothingEverHappens()
     {
-        TrackerFsm fsm = Make();
+        Rig rig = Make();
 
-        Assert.False(fsm.HasTrackers);
-        Assert.Empty(Feed(fsm, new TrackerStart()));
-        Assert.Equal(TrackerState.Idle, fsm.State);
-        Assert.Empty(Feed(fsm, new TrackerStop()));
+        rig.Tell(new TrackerStart());
+        rig.Tell(new TrackerCompleted());
+
+        Assert.Equal(TrackerState.Idle, rig.State);
+        Assert.Empty(rig.Calls);
+        Assert.False(rig.Fsm.UnderlyingActor.HasTrackers);
     }
 
     [Fact]
-    public void WaitsForTheTrackersIntervalThenAnnouncesRegularly()
+    public void StoppingBeforeEverStartingSaysNothingToTheTracker()
     {
-        TrackerFsm fsm = Make(["http://a"]);
-        Feed(fsm, new TrackerStart(), now: 0);
+        Rig rig = Make(["http://a"]);
 
-        Assert.Empty(Feed(fsm, new AnnounceSucceeded(Ok(intervalSeconds: 30)), now: 100));
-        Assert.Equal(TrackerState.Waiting, fsm.State);
+        rig.Tell(new TrackerStop());
 
-        Assert.Empty(Tick(fsm, 30_099));
-        SendAnnounce next = Only(Tick(fsm, 30_100));
-        Assert.Equal(AnnounceEvent.None, next.Event);                // Started is only for the first announce
-        Assert.Equal(TrackerState.Announcing, fsm.State);
+        Assert.Equal(TrackerState.Stopped, rig.State);
+        Assert.Empty(rig.Calls);
+    }
+
+    [Fact]
+    public void ReportsTheTransferTotalsInEveryAnnounce()
+    {
+        Rig rig = Make(["http://a"]);
+        rig.Tell(new StatsUpdate(5, 10, 1000));
+
+        rig.Tell(new TrackerStart());
+
+        AwaitCalls(rig, 1);
+        Assert.Equal((5L, 10L, 1000L), (rig.Calls[0].Uploaded, rig.Calls[0].Downloaded, rig.Calls[0].Left));
+    }
+
+    [Fact]
+    public void ForwardsTheReturnedPeersToItsOwnerAndWaitsForTheInterval()
+    {
+        Rig rig = Make(["http://a"]);
+        rig.Tell(new TrackerStart());
+        AwaitCalls(rig, 1);
+        var peer = new IPEndPoint(IPAddress.Parse("10.0.0.1"), 6881);
+
+        rig.Client.Succeed(30, 0, peer);
+
+        AwaitState(rig, TrackerState.Waiting);
+        Assert.Equal(new[] { peer }, ExpectMsg<PeersDiscovered>().Peers.ToArray());
+
+        Advance(29_000);
+        Assert.Single(rig.Calls);                              // not yet
+
+        Advance(1000);
+        AwaitCalls(rig, 2);
+        Assert.Equal(AnnounceEvent.None, rig.Calls[1].Event);  // Started is only for the first announce
+        Assert.Equal(TrackerState.Announcing, rig.State);
     }
 
     [Fact]
     public void UsesTheDefaultIntervalWhenTheTrackerGivesNoneAndHonoursMinInterval()
     {
-        TrackerFsm none = Make(["http://a"]);
-        Feed(none, new TrackerStart());
-        Feed(none, new AnnounceSucceeded(Ok()), now: 0);
-        Assert.Empty(Tick(none, 59_999));
-        Assert.Single(Tick(none, 60_000));
+        Rig none = Make(["http://a"]);
+        none.Tell(new TrackerStart());
+        AwaitCalls(none, 1);
+        none.Client.Succeed();
+        AwaitState(none, TrackerState.Waiting);
+        Advance(59_999);
+        Assert.Single(none.Calls);
+        Advance(1);
+        AwaitCalls(none, 2);
 
-        TrackerFsm min = Make(["http://a"]);
-        Feed(min, new TrackerStart());
-        Feed(min, new AnnounceSucceeded(Ok(intervalSeconds: 10, minSeconds: 120)), now: 0);
-        Assert.Empty(Tick(min, 119_999));
-        Assert.Single(Tick(min, 120_000));
+        Rig min = Make(["http://a"]);
+        min.Tell(new TrackerStart());
+        AwaitCalls(min, 1);
+        min.Client.Succeed(intervalSeconds: 10, minSeconds: 120);
+        AwaitState(min, TrackerState.Waiting);
+        Advance(119_999);
+        Assert.Single(min.Calls);
+        Advance(1);
+        AwaitCalls(min, 2);
+    }
+
+    [Fact]
+    public void TrafficToTheActorDoesNotPostponeTheNextAnnounce()
+    {
+        // Akka resets a state timeout on every message; named timers are immune. Regular StatsUpdates must not starve the interval.
+        Rig rig = Make(["http://a"]);
+        rig.Tell(new TrackerStart());
+        AwaitCalls(rig, 1);
+        rig.Client.Succeed(10);
+        AwaitState(rig, TrackerState.Waiting);
+
+        for (int second = 0; second < 10; second++)
+        {
+            rig.Tell(new StatsUpdate(second, second, second));
+            Advance(1000);
+        }
+
+        AwaitCalls(rig, 2);
     }
 
     [Fact]
     public void FailureMovesOnToTheNextTrackerAndThenBacksOffExponentially()
     {
-        TrackerFsm fsm = Make(["http://a", "http://b"], ["http://c"]);
-        Feed(fsm, new TrackerStart());
+        Rig rig = Make(["http://a", "http://b"], ["http://c"]);
+        rig.Tell(new TrackerStart());
+        AwaitCalls(rig, 1);
 
-        Assert.Equal("http://b", Only(Feed(fsm, new AnnounceFailed("x"))).Url);      // next in the tier
-        Assert.Equal("http://c", Only(Feed(fsm, new AnnounceFailed("x"))).Url);      // then the next tier
-        Assert.Empty(Feed(fsm, new AnnounceFailed("x"), now: 1000));                 // everyone failed
-        Assert.Equal(TrackerState.Backoff, fsm.State);
+        rig.Client.Fail();
+        AwaitCalls(rig, 2);
+        Assert.Equal("http://b", rig.Calls[1].Url);                     // next in the tier
 
-        Assert.Empty(Tick(fsm, 1999));
-        Assert.Equal("http://a", Only(Tick(fsm, 2000)).Url);                         // a new round starts at the top; first delay was 1s
+        rig.Client.Fail();
+        AwaitCalls(rig, 3);
+        Assert.Equal("http://c", rig.Calls[2].Url);                     // then the next tier
 
-        Feed(fsm, new AnnounceFailed("x"));
-        Feed(fsm, new AnnounceFailed("x"));
-        Feed(fsm, new AnnounceFailed("x"), now: 10_000);                             // second failed round: 2s
-        Assert.Empty(Tick(fsm, 11_999));
-        Assert.Single(Tick(fsm, 12_000));
+        rig.Client.Fail();                                              // everyone failed
+        AwaitState(rig, TrackerState.Backoff);
+
+        Advance(999);
+        Assert.Equal(3, rig.Calls.Count);
+        Advance(1);
+        AwaitCalls(rig, 4);
+        Assert.Equal("http://a", rig.Calls[3].Url);                     // a new round starts at the top; the first delay was 1s
+
+        rig.Client.Fail();                                              // each failure issues the next announce asynchronously
+        AwaitCalls(rig, 5);
+        rig.Client.Fail();
+        AwaitCalls(rig, 6);
+        rig.Client.Fail();
+        AwaitState(rig, TrackerState.Backoff);
+        Advance(1999);
+        Assert.Equal(6, rig.Calls.Count);
+        Advance(1);                                                     // second failed round: 2s
+        AwaitCalls(rig, 7);
     }
 
     [Fact]
     public void BackoffIsCapped()
     {
-        TrackerFsm fsm = Make(["http://a"]);
-        Feed(fsm, new TrackerStart());
+        Rig rig = Make(["http://a"]);
+        rig.Tell(new TrackerStart());
+        AwaitCalls(rig, 1);
 
-        long now = 0;
-        for (int round = 0; round < 10; round++)
+        for (int round = 1; round <= 8; round++)
         {
-            Feed(fsm, new AnnounceFailed("x"), now);
-            now += 8000;                                       // the cap: never longer than BackoffMaxMs
-            Assert.Single(Tick(fsm, now));
+            rig.Client.Fail();
+            AwaitState(rig, TrackerState.Backoff);
+            Advance(8000);                                              // never longer than BackoffMaxMs
+            AwaitCalls(rig, round + 1);
         }
     }
 
     [Fact]
     public void AWorkingTrackerIsPromotedToTheFrontOfItsTier()
     {
-        TrackerFsm fsm = Make(["http://a", "http://b"]);
-        Feed(fsm, new TrackerStart());
-        Feed(fsm, new AnnounceFailed("x"));                     // a failed, b is now being tried
-        Feed(fsm, new AnnounceSucceeded(Ok(intervalSeconds: 5)), now: 0);
+        Rig rig = Make(["http://a", "http://b"]);
+        rig.Tell(new TrackerStart());
+        AwaitCalls(rig, 1);
+        rig.Client.Fail();                                              // a failed, b is being tried
+        AwaitCalls(rig, 2);
 
-        Assert.Equal("http://b", fsm.CurrentUrl);
-        Assert.Equal("http://b", Only(Tick(fsm, 5000)).Url);   // next announce goes to the one that worked
+        rig.Client.Succeed(intervalSeconds: 5);
+        AwaitState(rig, TrackerState.Waiting);
+
+        Assert.Equal("http://b", rig.Fsm.UnderlyingActor.CurrentUrl(rig.Fsm.StateData));
+        Advance(5000);
+        AwaitCalls(rig, 3);
+        Assert.Equal("http://b", rig.Calls[2].Url);                     // the next announce goes to the one that worked
     }
 
     [Fact]
-    public void CompletedAnnouncesImmediatelyOrAfterTheCurrentAnnounce()
+    public void CompletedAnnouncesImmediatelyWhenWaiting()
     {
-        TrackerFsm waiting = Make(["http://a"]);
-        Feed(waiting, new TrackerStart());
-        Feed(waiting, new AnnounceSucceeded(Ok(intervalSeconds: 600)));
-        Assert.Equal(AnnounceEvent.Completed, Only(Feed(waiting, new TrackerCompleted())).Event);
+        Rig rig = Make(["http://a"]);
+        rig.Tell(new TrackerStart());
+        AwaitCalls(rig, 1);
+        rig.Client.Succeed(600);
+        AwaitState(rig, TrackerState.Waiting);
 
-        TrackerFsm busy = Make(["http://a"]);
-        Feed(busy, new TrackerStart());
-        Assert.Empty(Feed(busy, new TrackerCompleted()));                              // Started is still in flight
-        Assert.Equal(AnnounceEvent.Completed, Only(Feed(busy, new AnnounceSucceeded(Ok(intervalSeconds: 600)))).Event);
+        rig.Tell(new TrackerCompleted());
+
+        AwaitCalls(rig, 2);
+        Assert.Equal(AnnounceEvent.Completed, rig.Calls[1].Event);
     }
 
     [Fact]
-    public void StopSaysGoodbyeOnceAndThenIgnoresEverything()
+    public void CompletedDuringAnAnnounceIsSentRightAfterItIsAnswered()
     {
-        TrackerFsm fsm = Make(["http://a"]);
-        Feed(fsm, new TrackerStart());
-        Feed(fsm, new AnnounceSucceeded(Ok(intervalSeconds: 600)));
+        Rig rig = Make(["http://a"]);
+        rig.Tell(new TrackerStart());
+        AwaitCalls(rig, 1);
 
-        Assert.Equal(AnnounceEvent.Stopped, Only(Feed(fsm, new TrackerStop())).Event);
-        Assert.Equal(TrackerState.Stopped, fsm.State);
+        rig.Tell(new TrackerCompleted());                               // Started is still in flight
+        Assert.Single(rig.Calls);
 
-        Assert.Empty(Feed(fsm, new TrackerStart()));
-        Assert.Empty(Feed(fsm, new TrackerCompleted()));
-        Assert.Empty(Tick(fsm, 10_000_000));
-        Assert.Empty(Feed(fsm, new TrackerStop()));
+        rig.Client.Succeed(600);
+
+        AwaitCalls(rig, 2);
+        Assert.Equal(AnnounceEvent.Completed, rig.Calls[1].Event);
+    }
+
+    [Fact]
+    public void StopSaysGoodbyeOnceAndCanBeStartedAgain()
+    {
+        Rig rig = Make(["http://a"]);
+        rig.Tell(new TrackerStart());
+        AwaitCalls(rig, 1);
+        rig.Client.Succeed(600);
+        AwaitState(rig, TrackerState.Waiting);
+
+        rig.Tell(new TrackerStop());
+
+        Assert.Equal(TrackerState.Stopped, rig.State);
+        AwaitCalls(rig, 2);
+        Assert.Equal(AnnounceEvent.Stopped, rig.Calls[1].Event);
+
+        rig.Tell(new TrackerCompleted());                               // ignored while stopped
+        rig.Tell(new TrackerStop());
+        Advance(10_000_000);
+        Assert.Equal(2, rig.Calls.Count);
+
+        rig.Tell(new TrackerStart());                                   // a restarted torrent announces Started again
+        AwaitCalls(rig, 3);
+        Assert.Equal(AnnounceEvent.Started, rig.Calls[2].Event);
+        Assert.Equal(TrackerState.Announcing, rig.State);
     }
 
     [Fact]
     public void StrayResultsAreIgnored()
     {
-        TrackerFsm fsm = Make(["http://a"]);
+        Rig rig = Make(["http://a"]);
 
-        Assert.Empty(Feed(fsm, new AnnounceSucceeded(Ok())));      // nothing was in flight
-        Assert.Empty(Feed(fsm, new AnnounceFailed("x")));
-        Assert.Equal(TrackerState.Idle, fsm.State);
+        rig.Tell(new AnnounceSucceeded(new AnnounceResponse(true, null, TimeSpan.Zero, TimeSpan.Zero, [])));   // nothing was in flight
+        rig.Tell(new AnnounceFailed("x"));
+
+        Assert.Equal(TrackerState.Idle, rig.State);
+        NoMessage();
     }
 
     [Fact]
     public void TiersComeFromTheAnnounceListElseTheSingleAnnounceUrl()
     {
-        var content = TestTorrents.Content(1000);
+        byte[] content = TestTorrents.Content(1000);
 
         var withList = TestTorrents.Single(content, 256, "a.bin", ["http://a", "http://b"], ["http://c"]);
-        List<List<string>> tiers = TrackerFsm.TiersFor(withList, new Random(1));
+        List<IReadOnlyList<string>> tiers = TrackerFsm.TiersFor(withList, new Random(1));
         Assert.Equal(2, tiers.Count);
-        Assert.Equal(new[] { "http://a", "http://b" }, tiers[0].OrderBy(u => u).ToArray());   // shuffled, so compare as a set
+        Assert.Equal(new[] { "http://a", "http://b" }, tiers[0].OrderBy(u => u).ToArray());     // shuffled, so compare as a set
         Assert.Equal(new[] { "http://c" }, tiers[1].ToArray());
 
-        var none = TestTorrents.Single(content, 256);
-        Assert.Empty(TrackerFsm.TiersFor(none, new Random(1)));
+        Assert.Empty(TrackerFsm.TiersFor(TestTorrents.Single(content, 256), new Random(1)));
     }
 }

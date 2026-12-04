@@ -4,6 +4,8 @@
   </PropertyGroup>
   <ItemGroup>
     <!-- Versions are a starting point; bump to the latest stable when you first restore. -->
+    <PackageVersion Include="Akka" Version="1.5.0" />
+    <PackageVersion Include="Akka.TestKit.Xunit2" Version="1.5.0" />
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
     <PackageVersion Include="xunit" Version="2.9.3" />
     <PackageVersion Include="xunit.runner.visualstudio" Version="3.1.4" />

@@ -11,14 +11,16 @@ namespace Arivi.Peers;
 /// <summary>
 /// The I/O side of one peer: where pipes and channels meet the state machines. It owns no protocol rules.
 /// <list type="bullet">
-/// <item>Read loop: PipeReader → <see cref="WireCodec"/> → <see cref="PeerInput"/> events pushed to the sink.
-/// The sink is awaited, so a slow consumer stops the loop reading, the pipe fills, and TCP flow control slows the sender.</item>
+/// <item>Read loop: PipeReader → <see cref="WireCodec"/> → <see cref="PeerInput"/> events pushed to the sink. Only
+/// <c>inboundWindow</c> items may be unacknowledged at once (see <see cref="Acknowledge"/>); beyond that the loop stops
+/// reading, the pipe fills, and TCP flow control slows the sender. This is what keeps a fast peer from growing an
+/// actor mailbox without limit.</item>
 /// <item>Write loop: a bounded outbox channel → codec → PipeWriter. Messages queued together are flushed together.</item>
 /// <item>Any failure or end of either loop becomes a single <see cref="ConnectionClosed"/> event.</item>
 /// </list>
 /// The loops never throw: exceptions from the transport are converted to a close reason at this edge.
 /// </summary>
-public sealed class PeerConnection
+public sealed class PeerConnection : IPeerWire
 {
     private readonly record struct Outbound(bool IsHandshake, Handshake Handshake, WireMessage Message);
 
@@ -27,19 +29,23 @@ public sealed class PeerConnection
     private readonly int _maxMessageLength;
     private readonly Channel<Outbound> _outbox;
     private readonly CancellationTokenSource _cts = new();
+    private readonly SemaphoreSlim _credits;
 
     private Task _run = Task.CompletedTask;
 
-    /// <param name="sink">Receives every event from the peer, in order. Awaited, which provides backpressure.</param>
+    /// <param name="sink">Receives every event from the peer, in order.</param>
+    /// <param name="inboundWindow">How many received handshakes/messages may be delivered but not yet acknowledged.</param>
     public PeerConnection(
         IDuplexPipe pipe,
         Func<PeerInput, ValueTask> sink,
         int outboxCapacity = 256,
-        int maxMessageLength = WireCodec.DefaultMaxMessageLength)
+        int maxMessageLength = WireCodec.DefaultMaxMessageLength,
+        int inboundWindow = 64)
     {
         _pipe = pipe;
         _sink = sink;
         _maxMessageLength = maxMessageLength;
+        _credits = new SemaphoreSlim(Math.Max(1, inboundWindow), Math.Max(1, inboundWindow));
         _outbox = Channel.CreateBounded<Outbound>(new BoundedChannelOptions(outboxCapacity)
         {
             SingleReader = true,
@@ -57,6 +63,19 @@ public sealed class PeerConnection
     public bool TrySend(in WireMessage message) => _outbox.Writer.TryWrite(new Outbound(false, default, message));
 
     public void Start() => _run = RunAsync();
+
+    /// <summary>Returns one unit of the inbound window, letting the read loop deliver another item.</summary>
+    public void Acknowledge()
+    {
+        try
+        {
+            _credits.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+            // more acknowledgements than deliveries; the window is already full, nothing to do
+        }
+    }
 
     /// <summary>Stops both loops and closes the pipe. Safe to call more than once.</summary>
     public void Close()
@@ -115,6 +134,7 @@ public sealed class PeerConnection
                         if (status == DecodeStatus.Decoded)
                         {
                             handshakeDone = true;
+                            await _credits.WaitAsync(cancellationToken).ConfigureAwait(false);
                             await _sink(new HandshakeReceived(handshake)).ConfigureAwait(false);
                             continue;
                         }
@@ -124,6 +144,7 @@ public sealed class PeerConnection
                         status = WireCodec.TryDecode(ref buffer, out WireMessage message, out error, _maxMessageLength);
                         if (status == DecodeStatus.Decoded)
                         {
+                            await _credits.WaitAsync(cancellationToken).ConfigureAwait(false);
                             await _sink(new MessageReceived(message)).ConfigureAwait(false);
                             continue;
                         }

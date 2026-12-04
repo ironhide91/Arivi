@@ -1,69 +1,65 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Akka.Actor;
+using Akka.TestKit;
 using Arivi.MetaInfo;
 using Arivi.Peers;
 using Arivi.Tests.Support;
 using Arivi.Wire;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Arivi.Tests.Peers;
 
-public class PeerFsmTests
+public class PeerFsmTests(ITestOutputHelper output) : ArivaTestKit(output)
 {
     private static readonly byte[] OurId = FakePeers.PeerId('O');
 
     // 4 pieces of 32 KiB: two blocks each.
     private static readonly Torrent Torrent = TestTorrents.Single(TestTorrents.Content(4 * 32768), 32768);
 
-    private sealed class Rig
+    private sealed record Rig(TestFSMRef<PeerFsm, PeerPhase, PeerData> Fsm, RecordingWire Wire)
     {
-        private long _now;
+        public void Tell(object message) => Fsm.Tell(message);
 
-        public Rig(bool initiator = true, PeerTimeouts timeouts = null)
+        public void Receive(WireMessage message) => Fsm.Tell(new MessageReceived(message));
+
+        public PeerPhase Phase => Fsm.StateName;
+        public PeerData Data => Fsm.StateData;
+    }
+
+    private Rig Make(bool initiator = true, PeerTimeouts timeouts = null)
+    {
+        var wire = new RecordingWire();
+        IActorRef owner = TestActor;
+        PeerTimeouts effective = timeouts ?? new PeerTimeouts();
+        Func<TimeSpan> clock = Clock.Read;
+        Func<IActorRef, IPeerWire> wireFactory = _ => wire;
+
+        Props props = Props.Create(() => new PeerFsm(1, owner, Torrent, OurId, initiator, effective, clock, wireFactory));
+        return new Rig(new TestFSMRef<PeerFsm, PeerPhase, PeerData>(Sys, props), wire);
+    }
+
+    // Connects and handshakes successfully, consuming the HandshakeCompleted notification.
+    private Rig Active(bool initiator = true, bool unchoked = false, PeerTimeouts timeouts = null)
+    {
+        Rig rig = Make(initiator, timeouts);
+        rig.Tell(new SocketConnected());
+        rig.Tell(new HandshakeReceived(RemoteHandshake()));
+        Notification<HandshakeCompleted>();
+
+        if (unchoked)
         {
-            Fsm = new PeerFsm(Torrent, OurId, initiator, timeouts ?? new PeerTimeouts(), 0);
+            rig.Receive(WireMessage.Unchoke);
+            Notification<UnchokedUs>();
         }
 
-        public PeerFsm Fsm { get; }
-
-        public List<PeerOutput> Step(PeerInput input, long advanceMs = 0)
-        {
-            _now += advanceMs;
-            var outputs = new List<PeerOutput>();
-            Fsm.Handle(input, _now, outputs);
-            return outputs;
-        }
-
-        public List<PeerOutput> Tick(long advanceMs)
-        {
-            _now += advanceMs;
-            var outputs = new List<PeerOutput>();
-            Fsm.Tick(_now, outputs);
-            return outputs;
-        }
-
-        public List<PeerOutput> Receive(WireMessage message) => Step(new MessageReceived(message));
-
-        // Connect and handshake successfully.
-        public Rig Active(bool unchoked = false)
-        {
-            Step(new SocketConnected());
-            Step(new HandshakeReceived(RemoteHandshake()));
-            if (unchoked)
-                Receive(WireMessage.Unchoke);
-            return this;
-        }
+        return rig;
     }
 
     private static Handshake RemoteHandshake(InfoHash? infoHash = null, byte[] peerId = null) =>
         new(0, infoHash ?? Torrent.InfoHash, peerId ?? FakePeers.PeerId('R'));
-
-    private static IEnumerable<PeerNotification> Notifications(IEnumerable<PeerOutput> outputs) =>
-        outputs.OfType<Notify>().Select(n => n.Notification);
-
-    private static IEnumerable<WireMessage> Messages(IEnumerable<PeerOutput> outputs) =>
-        outputs.OfType<SendMessage>().Select(m => m.Message);
 
     private static Bitfield PiecesOf(params int[] pieces)
     {
@@ -73,72 +69,107 @@ public class PeerFsmTests
         return bitfield;
     }
 
+    private T Notification<T>() where T : PeerNotification => Assert.IsType<T>(ExpectMsg<PeerNotified>().Notification);
+
+    private void ExpectClosed(Rig rig, string reasonContains)
+    {
+        var closed = Notification<Closed>();
+        Assert.Contains(reasonContains, closed.Reason);
+        Assert.True(rig.Wire.Closed);
+
+        Watch(rig.Fsm);
+        ExpectTerminated(rig.Fsm);
+    }
+
     // ---------------------------------------------------------------- handshake
+
+    [Fact]
+    public void StartsTheTransportWhenItStarts()
+    {
+        Rig rig = Make();
+
+        Assert.True(rig.Wire.Started);
+        Assert.Equal(PeerPhase.Connecting, rig.Phase);
+    }
 
     [Fact]
     public void InitiatorSpeaksFirstAndBecomesActiveOnAValidReply()
     {
-        var rig = new Rig(initiator: true);
+        Rig rig = Make(initiator: true);
 
-        Assert.Equal(PeerPhase.Connecting, rig.Fsm.Phase);
-        Assert.IsType<SendHandshake>(Assert.Single(rig.Step(new SocketConnected())));
-        Assert.Equal(PeerPhase.Handshaking, rig.Fsm.Phase);
+        rig.Tell(new SocketConnected());
+        Assert.Equal(PeerPhase.Handshaking, rig.Phase);
+        Assert.Single(rig.Wire.Handshakes);
+        Assert.True(rig.Wire.Handshakes[0].InfoHash == Torrent.InfoHash);
 
-        List<PeerOutput> outputs = rig.Step(new HandshakeReceived(RemoteHandshake()));
+        rig.Tell(new HandshakeReceived(RemoteHandshake()));
 
-        Assert.Equal(PeerPhase.Active, rig.Fsm.Phase);
-        Assert.IsType<HandshakeCompleted>(Assert.Single(Notifications(outputs)));
-        Assert.DoesNotContain(outputs, o => o is SendHandshake);
+        Assert.Equal(PeerPhase.Active, rig.Phase);
+        Notification<HandshakeCompleted>();
+        Assert.Single(rig.Wire.Handshakes);                // ours was sent once, already
+        Assert.Equal(1, rig.Wire.Acknowledged);            // the handshake was taken off the connection's window
     }
 
     [Fact]
     public void ListenerWaitsForTheRemoteHandshakeThenAnswers()
     {
-        var rig = new Rig(initiator: false);
+        Rig rig = Make(initiator: false);
 
-        Assert.Empty(rig.Step(new SocketConnected()));
-        List<PeerOutput> outputs = rig.Step(new HandshakeReceived(RemoteHandshake()));
+        rig.Tell(new SocketConnected());
+        Assert.Empty(rig.Wire.Handshakes);
 
-        Assert.Equal(PeerPhase.Active, rig.Fsm.Phase);
-        Assert.Contains(outputs, o => o is SendHandshake);
+        rig.Tell(new HandshakeReceived(RemoteHandshake()));
+
+        Assert.Equal(PeerPhase.Active, rig.Phase);
+        Assert.Single(rig.Wire.Handshakes);
     }
 
     [Fact]
-    public void RejectsAPeerOnADifferentTorrentOrOurselves()
+    public void RejectsAPeerOnADifferentTorrent()
     {
         Torrent other = TestTorrents.Single(TestTorrents.Content(5000, seed: 99), 1024);
+        Rig rig = Make();
+        rig.Tell(new SocketConnected());
 
-        var wrongTorrent = new Rig();
-        wrongTorrent.Step(new SocketConnected());
-        List<PeerOutput> outputs = wrongTorrent.Step(new HandshakeReceived(RemoteHandshake(other.InfoHash)));
-        Assert.Equal(PeerPhase.Closed, wrongTorrent.Fsm.Phase);
-        Assert.Contains(outputs, o => o is Close);
-        Assert.Contains(Notifications(outputs), n => n is Closed);
+        rig.Tell(new HandshakeReceived(RemoteHandshake(other.InfoHash)));
 
-        var self = new Rig();
-        self.Step(new SocketConnected());
-        self.Step(new HandshakeReceived(RemoteHandshake(peerId: OurId)));
-        Assert.Equal(PeerPhase.Closed, self.Fsm.Phase);
+        ExpectClosed(rig, "different torrent");
+    }
+
+    [Fact]
+    public void RejectsAConnectionToOurselves()
+    {
+        Rig rig = Make();
+        rig.Tell(new SocketConnected());
+
+        rig.Tell(new HandshakeReceived(RemoteHandshake(peerId: OurId)));
+
+        ExpectClosed(rig, "ourselves");
     }
 
     [Fact]
     public void HandshakeTimeoutClosesTheConnection()
     {
-        var rig = new Rig(timeouts: new PeerTimeouts(HandshakeMs: 1000));
-        rig.Step(new SocketConnected());
+        Rig rig = Make(timeouts: new PeerTimeouts(HandshakeMs: 1000));
+        rig.Tell(new SocketConnected());
 
-        Assert.Empty(rig.Tick(999));
-        Assert.Contains(rig.Tick(1), o => o is Close);
-        Assert.Equal(PeerPhase.Closed, rig.Fsm.Phase);
+        Advance(999);
+        Assert.Equal(PeerPhase.Handshaking, rig.Phase);
+        NoMessage();
+
+        Advance(1);
+        ExpectClosed(rig, "timed out");
     }
 
     [Fact]
     public void MessagesBeforeTheHandshakeAreAProtocolViolation()
     {
-        var rig = new Rig();
-        rig.Step(new SocketConnected());
+        Rig rig = Make();
+        rig.Tell(new SocketConnected());
 
-        Assert.Contains(rig.Receive(WireMessage.Unchoke), o => o is Close);
+        rig.Receive(WireMessage.Unchoke);
+
+        ExpectClosed(rig, "before the handshake");
     }
 
     // ---------------------------------------------------------------- messages from the peer
@@ -146,190 +177,278 @@ public class PeerFsmTests
     [Fact]
     public void TracksChokeAndInterestFlagsAsData()
     {
-        Rig rig = new Rig().Active();
+        Rig rig = Active();
+        Assert.True(rig.Data.PeerChoking);
+        Assert.False(rig.Data.PeerInterested);
 
-        Assert.True(rig.Fsm.PeerChoking);
-        Assert.IsType<UnchokedUs>(Assert.Single(Notifications(rig.Receive(WireMessage.Unchoke))));
-        Assert.False(rig.Fsm.PeerChoking);
+        rig.Receive(WireMessage.Unchoke);
+        Notification<UnchokedUs>();
+        Assert.False(rig.Data.PeerChoking);
 
-        Assert.Equal(true, ((PeerInterestChanged)Assert.Single(Notifications(rig.Receive(WireMessage.Interested)))).Interested);
-        Assert.True(rig.Fsm.PeerInterested);
+        rig.Receive(WireMessage.Interested);
+        Assert.True(Notification<PeerInterestChanged>().Interested);
+        Assert.True(rig.Data.PeerInterested);
+
         rig.Receive(WireMessage.NotInterested);
-        Assert.False(rig.Fsm.PeerInterested);
+        Assert.False(Notification<PeerInterestChanged>().Interested);
+        Assert.False(rig.Data.PeerInterested);
     }
 
     [Fact]
-    public void BitfieldMustComeFirstAndBeValid()
+    public void EveryReceivedMessageIsAcknowledgedSoTheConnectionKeepsReading()
     {
-        Rig good = new Rig().Active();
-        var received = (BitfieldReceived)Assert.Single(Notifications(good.Receive(WireMessage.Bitfield(PiecesOf(1, 3).ToWire()))));
-        Assert.True(received.Pieces.Get(1) && received.Pieces.Get(3));
+        Rig rig = Active();
+        int before = rig.Wire.Acknowledged;
 
-        Rig late = new Rig().Active();
+        rig.Receive(WireMessage.KeepAlive);
+        rig.Receive(WireMessage.Port(6881));
+        rig.Receive(WireMessage.Have(1));
+        Notification<HaveReceived>();
+
+        Assert.Equal(before + 3, rig.Wire.Acknowledged);
+    }
+
+    [Fact]
+    public void AValidBitfieldMustComeFirst()
+    {
+        Rig rig = Active();
+
+        rig.Receive(WireMessage.Bitfield(PiecesOf(1, 3).ToWire()));
+
+        Bitfield received = Notification<BitfieldReceived>().Pieces;
+        Assert.True(received.Get(1) && received.Get(3) && !received.Get(0));
+        Assert.True(rig.Fsm.UnderlyingActor.PeerPieces.Get(3));
+    }
+
+    [Fact]
+    public void ALateOrMalformedBitfieldIsRejected()
+    {
+        Rig late = Active();
         late.Receive(WireMessage.Unchoke);
-        Assert.Contains(late.Receive(WireMessage.Bitfield(PiecesOf(1).ToWire())), o => o is Close);
+        Notification<UnchokedUs>();
+        late.Receive(WireMessage.Bitfield(PiecesOf(1).ToWire()));
+        ExpectClosed(late, "Bitfield");
 
-        Rig badLength = new Rig().Active();
-        Assert.Contains(badLength.Receive(WireMessage.Bitfield(new byte[5])), o => o is Close);
+        Rig wrongLength = Active();
+        wrongLength.Receive(WireMessage.Bitfield(new byte[5]));
+        ExpectClosed(wrongLength, "Bitfield");
 
-        Rig spareBits = new Rig().Active();
-        Assert.Contains(spareBits.Receive(WireMessage.Bitfield(new byte[] { 0b1111_1111 })), o => o is Close);   // 4 pieces: low 4 bits must be 0
+        Rig spareBits = Active();
+        spareBits.Receive(WireMessage.Bitfield(new byte[] { 0b1111_1111 }));     // 4 pieces: the low 4 bits must be zero
+        ExpectClosed(spareBits, "Bitfield");
     }
 
     [Fact]
     public void HaveIsRangeCheckedAndNotRepeated()
     {
-        Rig rig = new Rig().Active();
+        Rig rig = Active();
 
-        Assert.Equal(2, ((HaveReceived)Assert.Single(Notifications(rig.Receive(WireMessage.Have(2))))).Piece);
-        Assert.Empty(rig.Receive(WireMessage.Have(2)));                      // duplicate
-        Assert.True(rig.Fsm.PeerPieces.Get(2));
+        rig.Receive(WireMessage.Have(2));
+        Assert.Equal(2, Notification<HaveReceived>().Piece);
 
-        Assert.Contains(rig.Receive(WireMessage.Have(4)), o => o is Close);   // only 0..3 exist
+        rig.Receive(WireMessage.Have(2));                    // duplicate: no second notification
+        NoMessage();
+
+        rig.Receive(WireMessage.Have(4));                    // only 0..3 exist
+        ExpectClosed(rig, "does not exist");
     }
 
     [Fact]
     public void OnlyBlocksWeAskedForAreAccepted()
     {
-        Rig rig = new Rig().Active(unchoked: true);
-        rig.Step(new RequestBlocks([new BlockRequest(1, 0, 16384)]));
+        Rig rig = Active(unchoked: true);
+        rig.Tell(new RequestBlocks([new BlockRequest(1, 0, 16384)]));
 
-        Assert.Empty(rig.Receive(WireMessage.Piece(2, 0, new byte[16384])));          // never requested
-        Assert.Empty(rig.Receive(WireMessage.Piece(1, 0, new byte[100])));            // wrong length
+        rig.Receive(WireMessage.Piece(2, 0, new byte[16384]));        // never requested
+        rig.Receive(WireMessage.Piece(1, 0, new byte[100]));          // wrong length
+        NoMessage();
 
-        var block = (BlockReceived)Assert.Single(Notifications(rig.Receive(WireMessage.Piece(1, 0, new byte[16384]))));
-        Assert.Equal(1, block.Piece);
-        Assert.Equal(0, rig.Fsm.OutstandingRequests);
-        Assert.Empty(rig.Receive(WireMessage.Piece(1, 0, new byte[16384])));          // a second copy is dropped
+        rig.Receive(WireMessage.Piece(1, 0, new byte[16384]));
+        var block = Notification<BlockReceived>();
+        Assert.Equal((1, 0), (block.Piece, block.Begin));
+        Assert.Equal(0, rig.Fsm.UnderlyingActor.OutstandingRequests);
+
+        rig.Receive(WireMessage.Piece(1, 0, new byte[16384]));        // a second copy is dropped
+        NoMessage();
     }
 
     [Fact]
     public void RequestsFromThePeerAreServedOnlyWhileWeAreNotChokingIt()
     {
-        Rig rig = new Rig().Active();
+        Rig rig = Active();
 
-        Assert.Empty(rig.Receive(WireMessage.Request(0, 0, 16384)));                  // we start out choking
-        rig.Step(new SetChoking(false));
-        var request = (BlockRequested)Assert.Single(Notifications(rig.Receive(WireMessage.Request(0, 16384, 16384))));
-        Assert.Equal(16384, request.Begin);
+        rig.Receive(WireMessage.Request(0, 0, 16384));                // we start out choking
+        NoMessage();
 
-        Assert.Contains(rig.Receive(WireMessage.Request(9, 0, 16384)), o => o is Close);        // no such piece
-        Assert.True(rig.Fsm.Phase == PeerPhase.Closed);
-
-        Rig huge = new Rig().Active();
-        Assert.Contains(huge.Receive(WireMessage.Request(0, 0, 1_000_000)), o => o is Close);   // absurd length
-        Rig beyond = new Rig().Active();
-        Assert.Contains(beyond.Receive(WireMessage.Request(0, 30000, 16384)), o => o is Close); // runs past the piece
+        rig.Tell(new SetChoking(false));
+        rig.Receive(WireMessage.Request(0, 16384, 16384));
+        Assert.Equal(16384, Notification<BlockRequested>().Begin);
     }
 
-    // ---------------------------------------------------------------- commands and timers
+    [Theory]
+    [InlineData(9, 0, 16384)]          // no such piece
+    [InlineData(0, 0, 1_000_000)]      // absurd length
+    [InlineData(0, 30000, 16384)]      // runs past the end of the piece
+    [InlineData(0, 0, 0)]              // empty request
+    public void InvalidRequestsAreAProtocolViolation(int piece, int begin, int length)
+    {
+        Rig rig = Active();
+        rig.Tell(new SetChoking(false));
+
+        rig.Receive(WireMessage.Request(piece, begin, length));
+
+        ExpectClosed(rig, "Invalid block request");
+    }
+
+    // ---------------------------------------------------------------- commands
 
     [Fact]
     public void ChokingUsDropsOutstandingRequests()
     {
-        Rig rig = new Rig().Active(unchoked: true);
+        Rig rig = Active(unchoked: true);
         BlockRequest[] blocks = [new(0, 0, 16384), new(0, 16384, 16384)];
-        rig.Step(new RequestBlocks(blocks));
-        Assert.Equal(2, rig.Fsm.OutstandingRequests);
+        rig.Tell(new RequestBlocks(blocks));
+        Assert.Equal(2, rig.Fsm.UnderlyingActor.OutstandingRequests);
 
-        List<Notify> notifications = rig.Receive(WireMessage.Choke).OfType<Notify>().ToList();
+        rig.Receive(WireMessage.Choke);
 
-        var dropped = Assert.IsType<RequestsDropped>(notifications[0].Notification);
+        var dropped = Notification<RequestsDropped>();
         Assert.Equal(blocks.ToHashSet(), dropped.Blocks.ToHashSet());
-        Assert.IsType<ChokedUs>(notifications[1].Notification);
-        Assert.Equal(0, rig.Fsm.OutstandingRequests);
+        Notification<ChokedUs>();
+        Assert.Equal(0, rig.Fsm.UnderlyingActor.OutstandingRequests);
+        Assert.True(rig.Data.PeerChoking);
     }
 
     [Fact]
     public void RequestsWhileChokedAreHandedStraightBack()
     {
-        Rig rig = new Rig().Active();
+        Rig rig = Active();
         BlockRequest[] blocks = [new(0, 0, 16384)];
 
-        List<PeerOutput> outputs = rig.Step(new RequestBlocks(blocks));
+        rig.Tell(new RequestBlocks(blocks));
 
-        Assert.Empty(Messages(outputs));
-        Assert.Equal(blocks, ((RequestsDropped)Assert.Single(Notifications(outputs))).Blocks);
+        Assert.Equal(blocks, Notification<RequestsDropped>().Blocks);
+        Assert.Empty(rig.Wire.Messages);
     }
 
     [Fact]
     public void SendsRequestsAndOnlyChangesFlagsWhenTheyActuallyChange()
     {
-        Rig rig = new Rig().Active(unchoked: true);
+        Rig rig = Active(unchoked: true);
 
-        WireMessage request = Assert.Single(Messages(rig.Step(new RequestBlocks([new BlockRequest(3, 16384, 16384)]))));
+        rig.Tell(new RequestBlocks([new BlockRequest(3, 16384, 16384)]));
+        WireMessage request = Assert.Single(rig.Wire.Messages);
         Assert.Equal((MessageKind.Request, 3, 16384, 16384), (request.Kind, request.Index, request.Begin, request.Length));
 
-        Assert.Equal(MessageKind.Interested, Assert.Single(Messages(rig.Step(new SetInterested(true)))).Kind);
-        Assert.Empty(rig.Step(new SetInterested(true)));                       // already interested
-        Assert.Equal(MessageKind.Unchoke, Assert.Single(Messages(rig.Step(new SetChoking(false)))).Kind);
-        Assert.Empty(rig.Step(new SetChoking(false)));
-        Assert.Equal(MessageKind.Have, Assert.Single(Messages(rig.Step(new AnnounceHave(1)))).Kind);
-        Assert.Equal(MessageKind.Bitfield, Assert.Single(Messages(rig.Step(new SendBitfield(PiecesOf(0))))).Kind);
+        rig.Tell(new SetInterested(true));
+        rig.Tell(new SetInterested(true));                     // already interested: nothing more is sent
+        rig.Tell(new SetChoking(false));
+        rig.Tell(new SetChoking(false));
+        rig.Tell(new AnnounceHave(1));
+        rig.Tell(new SendBitfield(PiecesOf(0)));
+
+        Assert.Equal(
+            [MessageKind.Request, MessageKind.Interested, MessageKind.Unchoke, MessageKind.Have, MessageKind.Bitfield],
+            rig.Wire.Messages.Select(m => m.Kind).ToArray());
+        Assert.True(rig.Data.AmInterested);
+        Assert.False(rig.Data.AmChoking);
     }
 
     [Fact]
     public void ServesBlocksOnlyWhenUnchoked()
     {
-        Rig rig = new Rig().Active();
+        Rig rig = Active();
         byte[] data = new byte[16384];
 
-        Assert.Empty(rig.Step(new ServeBlock(0, 0, data)));
-        rig.Step(new SetChoking(false));
-        WireMessage piece = Assert.Single(Messages(rig.Step(new ServeBlock(0, 0, data))));
-        Assert.Equal(MessageKind.Piece, piece.Kind);
+        rig.Tell(new ServeBlock(0, 0, data));
+        Assert.Empty(rig.Wire.Messages);
+
+        rig.Tell(new SetChoking(false));
+        rig.Tell(new ServeBlock(0, 0, data));
+        WireMessage piece = rig.Wire.Messages.Single(m => m.Kind == MessageKind.Piece);
         Assert.Equal(16384, piece.Payload.Length);
     }
 
     [Fact]
+    public void RefusedSendsDropTheSlowPeer()
+    {
+        Rig rig = Active();
+        rig.Wire.RefuseSends = true;
+
+        rig.Tell(new SetInterested(true));
+
+        ExpectClosed(rig, "Outbox is full");
+    }
+
+    // ---------------------------------------------------------------- timers (virtual time)
+
+    [Fact]
     public void UnansweredRequestsTimeOutAndAreGivenBack()
     {
-        Rig rig = new Rig(timeouts: new PeerTimeouts(RequestMs: 5000, InactivityMs: 1_000_000, KeepAliveMs: 1_000_000)).Active(unchoked: true);
+        Rig rig = Active(unchoked: true, timeouts: new PeerTimeouts(RequestMs: 5000, InactivityMs: 1_000_000, KeepAliveMs: 1_000_000));
         BlockRequest block = new(0, 0, 16384);
-        rig.Step(new RequestBlocks([block]));
+        rig.Tell(new RequestBlocks([block]));
 
-        Assert.Empty(rig.Tick(4999));
-        var dropped = (RequestsDropped)Assert.Single(Notifications(rig.Tick(1)));
-        Assert.Equal(new[] { block }, dropped.Blocks);
-        Assert.Equal(0, rig.Fsm.OutstandingRequests);
-        Assert.Empty(rig.Tick(10_000));                                         // not reported twice
+        Advance(4000);
+        NoMessage();
+
+        Advance(1000);
+        Assert.Equal(new[] { block }, Notification<RequestsDropped>().Blocks);
+        Assert.Equal(0, rig.Fsm.UnderlyingActor.OutstandingRequests);
+
+        Advance(10_000);                                       // not reported twice
+        NoMessage();
     }
 
     [Fact]
     public void KeepAlivesAreSentAndSilentPeersAreDropped()
     {
-        Rig rig = new Rig(timeouts: new PeerTimeouts(InactivityMs: 10_000, KeepAliveMs: 3000)).Active();
+        Rig rig = Active(timeouts: new PeerTimeouts(InactivityMs: 10_000, KeepAliveMs: 3000));
 
-        Assert.Equal(MessageKind.KeepAlive, Assert.Single(Messages(rig.Tick(3000))).Kind);
-        Assert.Empty(rig.Tick(1000));                                           // just sent one
+        Advance(3000);
+        Assert.Equal(1, rig.Wire.Messages.Count(m => m.Kind == MessageKind.KeepAlive));
 
-        rig.Receive(WireMessage.KeepAlive);                                     // proof of life resets the inactivity clock
-        Assert.DoesNotContain(rig.Tick(6000), o => o is Close);
-        Assert.Contains(rig.Tick(10_000), o => o is Close);
-        Assert.Equal(PeerPhase.Closed, rig.Fsm.Phase);
+        Advance(1000);                                         // just sent one
+        Assert.Equal(1, rig.Wire.Messages.Count(m => m.Kind == MessageKind.KeepAlive));
+
+        rig.Receive(WireMessage.KeepAlive);                    // proof of life at t=4s
+        Advance(6000);                                         // t=10s: only 6s of silence
+        Assert.Equal(PeerPhase.Active, rig.Phase);
+
+        Advance(4000);                                         // t=14s: 10s of silence
+        ExpectClosed(rig, "silent");
     }
 
-    [Fact]
-    public void ClosedIsTerminal()
-    {
-        Rig rig = new Rig().Active();
-        var closed = (Closed)Assert.Single(Notifications(rig.Step(new ConnectionClosed("gone"))));
-        Assert.Equal("gone", closed.Reason);
+    // ---------------------------------------------------------------- ending
 
-        Assert.Empty(rig.Step(new SetInterested(true)));
-        Assert.Empty(rig.Receive(WireMessage.Unchoke));
-        Assert.Empty(rig.Tick(1_000_000));
-        Assert.Equal(PeerPhase.Closed, rig.Fsm.Phase);
+    [Fact]
+    public void ARemoteCloseEndsTheActorAndReportsTheReasonOnce()
+    {
+        Rig rig = Active();
+
+        rig.Tell(new ConnectionClosed("remote closed"));
+
+        ExpectClosed(rig, "remote closed");
+        NoMessage();
     }
 
     [Fact]
     public void DisconnectCommandClosesWithItsReason()
     {
-        Rig rig = new Rig().Active();
+        Rig rig = Active();
 
-        List<PeerOutput> outputs = rig.Step(new Disconnect("done with you"));
+        rig.Tell(new Disconnect("done with you"));
 
-        Assert.Equal("done with you", Assert.Single(outputs.OfType<Close>()).Reason);
-        Assert.Equal(PeerPhase.Closed, rig.Fsm.Phase);
+        ExpectClosed(rig, "done with you");
+    }
+
+    [Fact]
+    public void ClosingBeforeTheHandshakeStillClosesAndReports()
+    {
+        Rig rig = Make();
+
+        rig.Tell(new ConnectionClosed("never connected"));
+
+        ExpectClosed(rig, "never connected");
     }
 }

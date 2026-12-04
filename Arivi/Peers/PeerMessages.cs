@@ -4,9 +4,11 @@ using Arivi.Wire;
 
 namespace Arivi.Peers;
 
-// ------------------------------------------------------------------ input: what a PeerFsm is told
+// These records are the messages a PeerFsm actor understands (in) and sends to its owner (out).
 
-/// <summary>Everything a <see cref="PeerFsm"/> can be told: connection events and commands from the torrent.</summary>
+// ------------------------------------------------------------------ in: from the connection
+
+/// <summary>Everything a <see cref="PeerFsm"/> can be told: events from the connection and commands from the torrent.</summary>
 public abstract record PeerInput;
 
 /// <summary>The transport is up.</summary>
@@ -19,7 +21,8 @@ public sealed record MessageReceived(WireMessage Message) : PeerInput;
 /// <summary>The transport ended (remote closed, I/O error, or we closed it).</summary>
 public sealed record ConnectionClosed(string Reason) : PeerInput;
 
-// Commands from the torrent:
+// ------------------------------------------------------------------ in: commands from the torrent
+
 public sealed record RequestBlocks(IReadOnlyList<BlockRequest> Blocks) : PeerInput;
 public sealed record SetChoking(bool Choking) : PeerInput;
 public sealed record SetInterested(bool Interested) : PeerInput;
@@ -28,23 +31,10 @@ public sealed record SendBitfield(Bitfield Pieces) : PeerInput;
 public sealed record ServeBlock(int Piece, int Begin, ReadOnlyMemory<byte> Data) : PeerInput;
 public sealed record Disconnect(string Reason) : PeerInput;
 
-// ------------------------------------------------------------------ output: what a PeerFsm asks for
+// ------------------------------------------------------------------ out: to the owner
 
-/// <summary>What a <see cref="PeerFsm"/> wants done. The caller performs these in order.</summary>
-public abstract record PeerOutput;
-
-/// <summary>Send our handshake (the caller knows the info-hash and our peer id).</summary>
-public sealed record SendHandshake : PeerOutput;
-
-public sealed record SendMessage(WireMessage Message) : PeerOutput;
-
-/// <summary>Tear the transport down.</summary>
-public sealed record Close(string Reason) : PeerOutput;
-
-/// <summary>Tell the torrent something happened on this connection.</summary>
-public sealed record Notify(PeerNotification Notification) : PeerOutput;
-
-// ------------------------------------------------------------------ notifications to the torrent
+/// <summary>What a peer reports to the actor that owns it (the torrent).</summary>
+public sealed record PeerNotified(int PeerId, PeerNotification Notification);
 
 public abstract record PeerNotification;
 

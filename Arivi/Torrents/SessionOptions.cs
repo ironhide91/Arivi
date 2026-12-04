@@ -11,11 +11,14 @@ public sealed record SessionOptions
     /// <summary>The port reported to trackers (where we would accept connections).</summary>
     public int ListenPort { get; init; } = 6881;
 
-    /// <summary>How often timers are evaluated: timeouts, keep-alives, request refills, choke rounds, tracker schedule.</summary>
+    /// <summary>How often the torrent refills request pipelines and reports transfer totals to the tracker.</summary>
     public int TickIntervalMs { get; init; } = 1000;
 
     /// <summary>How many peers to ask trackers for.</summary>
     public int AnnounceNumWant { get; init; } = 50;
+
+    /// <summary>How many received messages a peer may have delivered but not yet processed; beyond this the connection stops reading (backpressure).</summary>
+    public int PeerInboundWindow { get; init; } = 64;
 
     public TorrentConfig Torrent { get; init; } = new();
     public PeerTimeouts Peer { get; init; } = new();

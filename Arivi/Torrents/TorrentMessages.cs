@@ -1,5 +1,4 @@
-using Arivi.Peers;
-using Arivi.Trackers;
+using System.IO.Pipelines;
 using Arivi.Wire;
 
 namespace Arivi.Torrents;
@@ -16,7 +15,7 @@ public enum TorrentState
     /// <summary>Every piece is present; we only serve others.</summary>
     Seeding,
 
-    /// <summary>Something went wrong that stopped the torrent (storage failure). See <see cref="TorrentFsm.Error"/>; a new start retries.</summary>
+    /// <summary>Something went wrong that stopped the torrent (storage failure). See <see cref="TorrentData.Error"/>; a new start retries.</summary>
     Error,
 }
 
@@ -30,41 +29,32 @@ public sealed record TorrentConfig(
     int ChokeIntervalMs = 10_000,
     int UnchokeSlots = 4);
 
-// ------------------------------------------------------------------ events in
+/// <summary>What the torrent FSM carries between messages. Peers, picker and buffers are owned by the actor itself.</summary>
+public sealed record TorrentData
+{
+    /// <summary>Why the torrent is in <see cref="TorrentState.Error"/>; null otherwise.</summary>
+    public string Error { get; init; }
+}
 
-public abstract record TorrentEvent;
+// ------------------------------------------------------------------ messages in
 
-public sealed record StartRequested : TorrentEvent;
-public sealed record StopRequested : TorrentEvent;
+public sealed record StartRequested;
+
+/// <summary>Disconnects everyone and tells the trackers. The sender gets <see cref="Akka.Done"/> back.</summary>
+public sealed record StopRequested;
+
+/// <summary>An established connection to adopt (an accepted one, or one dialled elsewhere).</summary>
+public sealed record AddPeer(IDuplexPipe Pipe, bool IsInitiator);
+
+// Results of background work, posted back to the actor by the task that did it:
 
 /// <summary>The startup scan finished; <paramref name="Have"/> holds the pieces found intact.</summary>
-public sealed record HashCheckFinished(Bitfield Have) : TorrentEvent;
-
-/// <summary>A connection exists (handshake may still be pending).</summary>
-public sealed record PeerJoined(int PeerId) : TorrentEvent;
-
-public sealed record PeerNotified(int PeerId, PeerNotification Notification) : TorrentEvent;
+public sealed record HashCheckFinished(Bitfield Have);
 
 /// <summary>A completed piece was verified (and, if <paramref name="Ok"/>, written to storage).</summary>
-public sealed record PieceStored(int Piece, bool Ok) : TorrentEvent;
+public sealed record PieceStored(int Piece, bool Ok);
 
-public sealed record StorageFailed(string Error) : TorrentEvent;
+public sealed record StorageFailed(string Error);
 
-// ------------------------------------------------------------------ commands out
-
-public abstract record TorrentCommand;
-
-public sealed record BeginHashCheck : TorrentCommand;
-
-/// <summary>Hash the piece; if it matches, write it. <paramref name="Buffer"/> came from <see cref="System.Buffers.ArrayPool{T}.Shared"/>
-/// and the executor must return it when done.</summary>
-public sealed record VerifyAndStore(int Piece, byte[] Buffer, int Length) : TorrentCommand;
-
-/// <summary>Read a block from storage and give it to the peer as a <see cref="ServeBlock"/>.</summary>
-public sealed record ServeBlockRequest(int PeerId, int Piece, int Begin, int Length) : TorrentCommand;
-
-public sealed record SendToPeer(int PeerId, PeerInput Input) : TorrentCommand;
-
-public sealed record NotifyTracker(AnnounceEvent Event) : TorrentCommand;
-
-public sealed record ReportError(string Message) : TorrentCommand;
+public sealed record ConnectSucceeded(IDuplexPipe Pipe);
+public sealed record ConnectFailed;

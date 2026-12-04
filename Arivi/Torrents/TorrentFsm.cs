@@ -1,25 +1,49 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.IO.Pipelines;
 using System.Linq;
+using System.Net;
+using System.Security.Cryptography;
+using System.Threading;
+using System.Threading.Tasks;
+using Akka.Actor;
 using Arivi.MetaInfo;
 using Arivi.Peers;
+using Arivi.Storage;
 using Arivi.Trackers;
 using Arivi.Wire;
 
 namespace Arivi.Torrents;
 
 /// <summary>
-/// The state machine for one torrent: Stopped → Checking → Downloading → Seeding (or Error).
-/// It is the brain that sits above the per-peer machines: it turns what peers report into piece requests, collects
-/// blocks into pieces, asks for verification, announces completed pieces, and decides who to unchoke.
-/// Pure and single-threaded like the other machines: no I/O, no timers, no exceptions. It reads events and the clock and
-/// appends <see cref="TorrentCommand"/>s that a host (see TorrentSession) carries out.
+/// Creates the <see cref="Props"/> of one peer actor. The default builds a <see cref="PeerFsm"/> over a
+/// <see cref="PeerConnection"/>; tests substitute probe actors so the torrent can be tested without sockets.
 /// </summary>
-public sealed class TorrentFsm
+public delegate Props PeerPropsFactory(int peerId, IActorRef owner, IDuplexPipe pipe, bool isInitiator);
+
+/// <summary>
+/// One torrent as an Akka FSM: Stopped → Checking → Downloading → Seeding (or Error), and the parent of its peer
+/// actors (<see cref="PeerFsm"/>) and tracker actor (<see cref="TrackerFsm"/>).
+/// <para>
+/// It turns what peers report into piece requests, collects blocks into pieces, asks for verification, announces
+/// completed pieces and decides who to unchoke. Slow work (hashing, disk, dialling) runs on other tasks and comes
+/// back as messages, so the actor itself never blocks. Periodic work uses two repeating timers that exist only while
+/// the torrent is running: <c>tick</c> (refill requests, report totals) and <c>choke</c> (re-choose who to unchoke).
+/// </para>
+/// <para>
+/// Peers, the piece picker and piece buffers are mutable and owned by this actor alone; the FSM data holds only what
+/// decides behaviour (the error).
+/// </para>
+/// </summary>
+public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
 {
-    private sealed class PeerInfo
+    private sealed record Tick;
+    private sealed record ChokeRound;
+
+    private sealed class PeerInfo(IActorRef peer)
     {
+        public IActorRef Ref { get; } = peer;
         public bool Ready;
         public bool PeerChoking = true;
         public bool PeerInterested;
@@ -35,104 +59,170 @@ public sealed class TorrentFsm
     private sealed record PieceBuffer(byte[] Data, int Size);
 
     private readonly Torrent _torrent;
-    private readonly TorrentConfig _config;
+    private readonly IPieceStore _store;
+    private readonly IPeerConnector _connector;
+    private readonly SessionOptions _options;
+    private readonly SessionStatus _status;
+    private readonly Func<TimeSpan> _clock;
+    private readonly PeerPropsFactory _peerProps;
     private readonly Random _random;
+    private readonly byte[] _peerId;
     private readonly Choker _choker;
+    private readonly IActorRef _tracker;
+    private readonly CancellationTokenSource _cts = new();
+
     private readonly Dictionary<int, PeerInfo> _peers = [];
     private readonly Dictionary<int, PieceBuffer> _buffers = [];
+    private readonly List<(IDuplexPipe Pipe, bool IsInitiator)> _waitingPeers = [];
+    private readonly HashSet<IPEndPoint> _triedEndpoints = [];
 
     private PiecePicker _picker;
     private long _haveBytes;
-    private long _lastChokeRound;
+    private long _downloaded;
+    private long _uploaded;
+    private int _nextPeerId;
+    private int _connecting;
 
-    public TorrentFsm(Torrent torrent, TorrentConfig config, Random random)
+    /// <param name="tracker">Null for no tracker (peers then come only from <see cref="AddPeer"/>).</param>
+    /// <param name="connector">Null to never dial out.</param>
+    /// <param name="clock">A monotonic clock handed to peer actors, injectable so tests control time.</param>
+    /// <param name="peerProps">How to build a peer actor; null for the real thing.</param>
+    public TorrentFsm(
+        Torrent torrent,
+        IPieceStore store,
+        ITrackerClient tracker,
+        IPeerConnector connector,
+        SessionOptions options,
+        SessionStatus status,
+        Func<TimeSpan> clock,
+        PeerPropsFactory peerProps = null)
     {
         _torrent = torrent;
-        _config = config;
-        _random = random;
-        _choker = new Choker(random, config.UnchokeSlots);
-        _picker = new PiecePicker(torrent, random, config.MaxActivePieces);
+        _store = store;
+        _connector = connector;
+        _options = options;
+        _status = status;
+        _clock = clock;
+        _peerProps = peerProps ?? DefaultPeerProps;
+
+        _random = options.RandomSeed is { } seed ? new Random(seed) : new Random();
+        _peerId = PeerIdGenerator.Create(_random);
+        _choker = new Choker(_random, options.Torrent.UnchokeSlots);
+        _picker = new PiecePicker(torrent, _random, options.Torrent.MaxActivePieces);
+
+        if (tracker is not null)
+        {
+            IActorRef owner = Self;
+            byte[] peerId = _peerId;
+            InfoHash infoHash = torrent.InfoHash;
+            List<IReadOnlyList<string>> tiers = TrackerFsm.TiersFor(torrent, _random);
+            int port = options.ListenPort, numWant = options.AnnounceNumWant;
+            TrackerTimings timings = options.Tracker;
+
+            _tracker = Context.ActorOf(
+                Props.Create(() => new TrackerFsm(owner, tracker, infoHash, peerId, port, numWant, tiers, timings)),
+                "tracker");
+        }
+
+        StartWith(TorrentState.Stopped, new TorrentData());
+
+        When(TorrentState.Stopped, OnStoppedOrError);
+        When(TorrentState.Error, OnStoppedOrError);
+        When(TorrentState.Checking, OnChecking);
+        When(TorrentState.Downloading, OnRunning);
+        When(TorrentState.Seeding, OnRunning);
+        WhenUnhandled(OnUnhandled);
+
+        OnTransition(OnTransitioned);
+        Initialize();
     }
 
-    public TorrentState State { get; private set; } = TorrentState.Stopped;
+    // The biggest message this torrent can legitimately need: a block (peers may use up to 32 KiB) or a full bitfield, plus headers.
+    // Anything larger is hostile or broken, and is rejected before it is buffered.
+    private int MaxMessageLength => Math.Max(32 * 1024, (_torrent.PieceCount + 7) / 8) + 16;
 
-    /// <summary>Why the torrent is in <see cref="TorrentState.Error"/>; null otherwise.</summary>
-    public string Error { get; private set; }
-
+    /// <summary>Pieces verified so far.</summary>
     public Bitfield Have => _picker.Have;
+
+    /// <summary>Connected peers (admitted, whether or not they have finished the handshake).</summary>
     public int PeerCount => _peers.Count;
 
-    /// <summary>Payload bytes received in blocks we asked for.</summary>
-    public long Downloaded { get; private set; }
-
-    /// <summary>Payload bytes we agreed to serve.</summary>
-    public long Uploaded { get; private set; }
-
+    private bool Seeding => _picker.IsComplete;
     /// <summary>Bytes still missing.</summary>
     public long Left => _torrent.TotalLength - _haveBytes;
 
-    // ---------------------------------------------------------------- input
+    // A supervisor decision: a peer actor that throws is stopped, never restarted (a restart would forget its connection).
+    // Its termination is handled like a closed connection.
+    protected override SupervisorStrategy SupervisorStrategy() => new OneForOneStrategy(_ => Directive.Stop);
 
-    public void Handle(TorrentEvent input, long nowMs, List<TorrentCommand> output)
+    protected override bool Receive(object message)
     {
-        switch (input)
+        bool handled = base.Receive(message);
+        _status.Update(StateName, _peers.Count, _downloaded, _uploaded, StateData?.Error);
+        return handled;
+    }
+
+    protected override void PostStop()
+    {
+        _cts.Cancel();
+
+        foreach (PieceBuffer buffer in _buffers.Values)
+            ArrayPool<byte>.Shared.Return(buffer.Data);
+        _buffers.Clear();
+
+        foreach ((IDuplexPipe pipe, _) in _waitingPeers)
+            CompleteQuietly(pipe);
+        _waitingPeers.Clear();
+
+        _status.FinishedSource.TrySetResult(StateName);
+        base.PostStop();
+    }
+
+    // ---------------------------------------------------------------- Stopped / Error
+
+    private State<TorrentState, TorrentData> OnStoppedOrError(Event<TorrentData> e)
+    {
+        switch (e.FsmEvent)
         {
             // A failed torrent can be retried (for example after freeing disk space).
-            case StartRequested when State is TorrentState.Stopped or TorrentState.Error:
-                Error = null;
-                State = TorrentState.Checking;
-                output.Add(new BeginHashCheck());
-                break;
+            case StartRequested:
+                Self.Tell(new StartChecking());
+                return GoTo(TorrentState.Checking).Using(new TorrentData());
 
-            case StopRequested:
-                Stop(output);
-                break;
+            case AddPeer add:
+                AdmitOrQueue(add.Pipe, add.IsInitiator);
+                return Stay();
 
-            case HashCheckFinished finished when State == TorrentState.Checking:
-                OnHashCheckFinished(finished.Have, nowMs, output);
-                break;
-
-            case PeerJoined joined:
-                if (State is TorrentState.Downloading or TorrentState.Seeding)
-                    _peers[joined.PeerId] = new PeerInfo();
-                else
-                    output.Add(new SendToPeer(joined.PeerId, new Disconnect("Torrent is not running")));
-                break;
-
-            case PeerNotified notified:
-                if (_peers.TryGetValue(notified.PeerId, out PeerInfo peer))
-                    OnPeer(notified.PeerId, peer, notified.Notification, output);
-                break;
-
-            case PieceStored stored:
-                OnPieceStored(stored, output);
-                break;
-
-            case StorageFailed failed:
-                Fail(failed.Error, output);
-                break;
+            default:
+                return null;
         }
     }
 
-    /// <summary>Advances the clock: refills request pipelines and, every <see cref="TorrentConfig.ChokeIntervalMs"/>, re-chooses who to unchoke.</summary>
-    public void Tick(long nowMs, List<TorrentCommand> output)
+    private sealed record StartChecking;
+
+    // ---------------------------------------------------------------- Checking
+
+    private State<TorrentState, TorrentData> OnChecking(Event<TorrentData> e)
     {
-        if (State is not (TorrentState.Downloading or TorrentState.Seeding))
-            return;
-
-        foreach ((int id, PeerInfo peer) in _peers)
-            TryRequest(id, peer, output);
-
-        if (nowMs - _lastChokeRound >= _config.ChokeIntervalMs)
+        switch (e.FsmEvent)
         {
-            _lastChokeRound = nowMs;
-            RunChoker(output);
+            case StartChecking:
+                HashCheck();
+                return Stay();
+
+            case HashCheckFinished finished:
+                return OnHashCheckFinished(finished.Have);
+
+            case AddPeer add:
+                _waitingPeers.Add((add.Pipe, add.IsInitiator));
+                return Stay();
+
+            default:
+                return null;
         }
     }
 
-    // ---------------------------------------------------------------- lifecycle
-
-    private void OnHashCheckFinished(Bitfield have, long nowMs, List<TorrentCommand> output)
+    private State<TorrentState, TorrentData> OnHashCheckFinished(Bitfield have)
     {
         for (int piece = 0; piece < have.Length; piece++)
         {
@@ -147,51 +237,149 @@ public sealed class TorrentFsm
                 _haveBytes += _torrent.GetPieceSize(piece);
         }
 
-        _lastChokeRound = nowMs;
-        State = _picker.IsComplete ? TorrentState.Seeding : TorrentState.Downloading;
-        output.Add(new NotifyTracker(AnnounceEvent.Started));
+        TellTracker(new TrackerStart());
+        return GoTo(_picker.IsComplete ? TorrentState.Seeding : TorrentState.Downloading);
     }
 
-    private void Stop(List<TorrentCommand> output)
+    // ---------------------------------------------------------------- Downloading / Seeding
+
+    private State<TorrentState, TorrentData> OnRunning(Event<TorrentData> e)
     {
-        if (State == TorrentState.Stopped)
+        switch (e.FsmEvent)
+        {
+            case AddPeer add:
+                AdmitOrQueue(add.Pipe, add.IsInitiator);
+                return Stay();
+
+            case PeerNotified notified:
+                if (_peers.TryGetValue(notified.PeerId, out PeerInfo peer))
+                    OnPeer(notified.PeerId, peer, notified.Notification);
+                return Stay();
+
+            case Terminated terminated:
+                // A peer actor that died without saying goodbye is treated as a closed connection.
+                foreach (KeyValuePair<int, PeerInfo> entry in _peers.Where(p => p.Value.Ref.Equals(terminated.ActorRef)).ToList())
+                    RemovePeer(entry.Key, entry.Value);
+                return Stay();
+
+            case PieceStored stored:
+                return OnPieceStored(stored);
+
+            case PeersDiscovered discovered:
+                ConnectTo(discovered.Peers);
+                return Stay();
+
+            case Tick:
+                foreach ((int id, PeerInfo info) in _peers)
+                    TryRequest(id, info);
+
+                TellTracker(null);   // refresh the totals the tracker will report
+                return Stay();
+
+            case ChokeRound:
+                RunChoker();
+                return Stay();
+
+            default:
+                return null;
+        }
+    }
+
+    // ---------------------------------------------------------------- anything else
+
+    private State<TorrentState, TorrentData> OnUnhandled(Event<TorrentData> e)
+    {
+        switch (e.FsmEvent)
+        {
+            case StopRequested:
+                return StopTorrent();
+
+            case StorageFailed failed when StateName is TorrentState.Checking or TorrentState.Downloading or TorrentState.Seeding:
+                return FailTorrent(failed.Error);
+
+            case ConnectSucceeded connected:
+                _connecting--;
+                AdmitOrQueue(connected.Pipe, isInitiator: true);
+                return Stay();
+
+            case ConnectFailed:
+                _connecting--;
+                return Stay();
+
+            default:
+                return Stay();   // stale results and notifications from a torrent that has since stopped
+        }
+    }
+
+    private void OnTransitioned(TorrentState from, TorrentState to)
+    {
+        // Akka reports the initial state as a transition into itself; that is not a change.
+        if (from == to)
             return;
 
-        bool wasRunning = State is TorrentState.Downloading or TorrentState.Seeding;
-        ReleaseEverything("Torrent stopped", output);
+        bool wasRunning = from is TorrentState.Downloading or TorrentState.Seeding;
+        bool isRunning = to is TorrentState.Downloading or TorrentState.Seeding;
+
+        if (!wasRunning && isRunning)
+        {
+            SetTimer("tick", new Tick(), TimeSpan.FromMilliseconds(Math.Max(1, _options.TickIntervalMs)), repeat: true);
+            SetTimer("choke", new ChokeRound(), TimeSpan.FromMilliseconds(Math.Max(1, _options.Torrent.ChokeIntervalMs)), repeat: true);
+            AdmitWaitingPeers();
+        }
+        else if (wasRunning && !isRunning)
+        {
+            CancelTimer("tick");
+            CancelTimer("choke");
+        }
+
+        if (to is TorrentState.Seeding or TorrentState.Error or TorrentState.Stopped)
+            _status.FinishedSource.TrySetResult(to);
+    }
+
+    // ---------------------------------------------------------------- stopping and failing
+
+    private State<TorrentState, TorrentData> StopTorrent()
+    {
+        if (StateName == TorrentState.Stopped)
+            return Stay().Replying(Akka.Done.Instance);
+
+        bool wasRunning = StateName is TorrentState.Downloading or TorrentState.Seeding;
+        ReleaseEverything("Torrent stopped");
 
         if (wasRunning)
-            output.Add(new NotifyTracker(AnnounceEvent.Stopped));
+            TellTracker(new TrackerStop());
 
-        State = TorrentState.Stopped;
+        return GoTo(TorrentState.Stopped).Using(new TorrentData()).Replying(Akka.Done.Instance);
     }
 
-    private void Fail(string error, List<TorrentCommand> output)
+    private State<TorrentState, TorrentData> FailTorrent(string error)
     {
-        if (State == TorrentState.Error)
-            return;
+        bool wasRunning = StateName is TorrentState.Downloading or TorrentState.Seeding;
+        ReleaseEverything("Torrent failed");
 
-        ReleaseEverything("Torrent failed", output);
-        Error = error;
-        State = TorrentState.Error;
-        output.Add(new ReportError(error));
+        if (wasRunning)
+            TellTracker(new TrackerStop());
+
+        return GoTo(TorrentState.Error).Using(new TorrentData { Error = error });
     }
 
     // Disconnects every peer, frees buffers and forgets in-progress pieces (verified pieces are kept).
-    private void ReleaseEverything(string reason, List<TorrentCommand> output)
+    private void ReleaseEverything(string reason)
     {
-        foreach (int id in _peers.Keys)
-            output.Add(new SendToPeer(id, new Disconnect(reason)));
+        foreach (PeerInfo peer in _peers.Values)
+        {
+            Context.Unwatch(peer.Ref);
+            peer.Ref.Tell(new Disconnect(reason));
+        }
 
         _peers.Clear();
 
         foreach (PieceBuffer buffer in _buffers.Values)
             ArrayPool<byte>.Shared.Return(buffer.Data);
-
         _buffers.Clear();
 
         Bitfield have = _picker.Have;
-        _picker = new PiecePicker(_torrent, _random, _config.MaxActivePieces);
+        _picker = new PiecePicker(_torrent, _random, _options.Torrent.MaxActivePieces);
         for (int piece = 0; piece < have.Length; piece++)
         {
             if (have.Get(piece))
@@ -201,24 +389,24 @@ public sealed class TorrentFsm
 
     // ---------------------------------------------------------------- peer notifications
 
-    private void OnPeer(int id, PeerInfo peer, PeerNotification notification, List<TorrentCommand> output)
+    private void OnPeer(int id, PeerInfo peer, PeerNotification notification)
     {
         switch (notification)
         {
             case HandshakeCompleted:
                 peer.Ready = true;
                 if (_picker.Have.Count > 0)
-                    output.Add(new SendToPeer(id, new SendBitfield(_picker.Have.Clone())));
+                    peer.Ref.Tell(new SendBitfield(_picker.Have.Clone()));
                 break;
 
             case BitfieldReceived bitfield:
                 _picker.SetPeerPieces(id, bitfield.Pieces);
-                OnPeerPiecesChanged(id, peer, output);
+                OnPeerPiecesChanged(id, peer);
                 break;
 
             case HaveReceived have:
                 _picker.PeerHas(id, have.Piece);
-                OnPeerPiecesChanged(id, peer, output);
+                OnPeerPiecesChanged(id, peer);
                 break;
 
             case ChokedUs:
@@ -227,25 +415,25 @@ public sealed class TorrentFsm
 
             case UnchokedUs:
                 peer.PeerChoking = false;
-                TryRequest(id, peer, output);
+                TryRequest(id, peer);
                 break;
 
             case PeerInterestChanged interest:
                 peer.PeerInterested = interest.Interested;
                 if (interest.Interested)
-                    UnchokeIfSlotFree(id, peer, output);
+                    UnchokeIfSlotFree(peer);
                 break;
 
             case BlockReceived block:
-                OnBlock(id, peer, block, output);
+                OnBlock(id, peer, block);
                 break;
 
             case BlockRequested request:
                 if (_picker.Have.Get(request.Piece))
                 {
                     peer.Uploaded += request.Length;
-                    Uploaded += request.Length;
-                    output.Add(new ServeBlockRequest(id, request.Piece, request.Begin, request.Length));
+                    _uploaded += request.Length;
+                    ServeBlock(peer, request.Piece, request.Begin, request.Length);
                 }
                 break;
 
@@ -257,23 +445,29 @@ public sealed class TorrentFsm
                 break;
 
             case Closed:
-                _picker.RemovePeer(id);
-                _peers.Remove(id);
+                RemovePeer(id, peer);
                 break;
         }
     }
 
-    private void OnPeerPiecesChanged(int id, PeerInfo peer, List<TorrentCommand> output)
+    private void RemovePeer(int id, PeerInfo peer)
     {
-        UpdateInterest(id, peer, output);
-
-        if (State == TorrentState.Seeding && _picker.PeerIsSeed(id))
-            output.Add(new SendToPeer(id, new Disconnect("Both sides are seeds")));
-        else
-            TryRequest(id, peer, output);
+        _picker.RemovePeer(id);
+        _peers.Remove(id);
+        Context.Unwatch(peer.Ref);
     }
 
-    private void OnBlock(int id, PeerInfo peer, BlockReceived block, List<TorrentCommand> output)
+    private void OnPeerPiecesChanged(int id, PeerInfo peer)
+    {
+        UpdateInterest(id, peer);
+
+        if (Seeding && _picker.PeerIsSeed(id))
+            peer.Ref.Tell(new Disconnect("Both sides are seeds"));
+        else
+            TryRequest(id, peer);
+    }
+
+    private void OnBlock(int id, PeerInfo peer, BlockReceived block)
     {
         peer.Outstanding = Math.Max(0, peer.Outstanding - 1);
 
@@ -281,7 +475,7 @@ public sealed class TorrentFsm
         if (outcome is BlockOutcome.Accepted or BlockOutcome.PieceComplete)
         {
             peer.Downloaded += block.Data.Length;
-            Downloaded += block.Data.Length;
+            _downloaded += block.Data.Length;
 
             if (!_buffers.TryGetValue(block.Piece, out PieceBuffer buffer))
             {
@@ -294,67 +488,70 @@ public sealed class TorrentFsm
 
             if (outcome == BlockOutcome.PieceComplete)
             {
-                _buffers.Remove(block.Piece);                 // ownership passes to whoever runs the command
-                output.Add(new VerifyAndStore(block.Piece, buffer.Data, buffer.Size));
+                _buffers.Remove(block.Piece);                // ownership passes to the verification task, which returns the buffer
+                VerifyAndStore(block.Piece, buffer.Data, buffer.Size);
             }
         }
 
-        TryRequest(id, peer, output);
+        TryRequest(id, peer);
     }
 
-    private void OnPieceStored(PieceStored stored, List<TorrentCommand> output)
+    private State<TorrentState, TorrentData> OnPieceStored(PieceStored stored)
     {
-        if (State is not (TorrentState.Downloading or TorrentState.Seeding))
-            return;
-
         _picker.OnPieceVerified(stored.Piece, stored.Ok);
 
+        bool finished = false;
         if (stored.Ok)
         {
             _haveBytes += _torrent.GetPieceSize(stored.Piece);
 
-            foreach ((int id, PeerInfo peer) in _peers)
+            foreach (PeerInfo peer in _peers.Values)
             {
                 if (peer.Ready)
-                    output.Add(new SendToPeer(id, new AnnounceHave(stored.Piece)));
+                    peer.Ref.Tell(new AnnounceHave(stored.Piece));
             }
 
-            if (_picker.IsComplete && State == TorrentState.Downloading)
+            if (_picker.IsComplete && StateName == TorrentState.Downloading)
             {
-                State = TorrentState.Seeding;
-                output.Add(new NotifyTracker(AnnounceEvent.Completed));
+                finished = true;
+                TellTracker(new TrackerCompleted());
 
-                foreach (int id in _peers.Keys.Where(_picker.PeerIsSeed))
-                    output.Add(new SendToPeer(id, new Disconnect("Both sides are seeds")));
+                foreach ((int id, PeerInfo peer) in _peers)
+                {
+                    if (_picker.PeerIsSeed(id))
+                        peer.Ref.Tell(new Disconnect("Both sides are seeds"));
+                }
             }
         }
 
         // A failed piece starts over; either way, interest and request pipelines may have changed.
         foreach ((int id, PeerInfo peer) in _peers)
         {
-            UpdateInterest(id, peer, output);
-            TryRequest(id, peer, output);
+            UpdateInterest(id, peer);
+            TryRequest(id, peer);
         }
+
+        return finished ? GoTo(TorrentState.Seeding) : Stay();
     }
 
     // ---------------------------------------------------------------- requesting
 
-    private void UpdateInterest(int id, PeerInfo peer, List<TorrentCommand> output)
+    private void UpdateInterest(int id, PeerInfo peer)
     {
-        bool interested = State == TorrentState.Downloading && _picker.IsInterestedIn(id);
+        bool interested = !Seeding && _picker.IsInterestedIn(id);
         if (interested == peer.AmInterested)
             return;
 
         peer.AmInterested = interested;
-        output.Add(new SendToPeer(id, new SetInterested(interested)));
+        peer.Ref.Tell(new SetInterested(interested));
     }
 
-    private void TryRequest(int id, PeerInfo peer, List<TorrentCommand> output)
+    private void TryRequest(int id, PeerInfo peer)
     {
-        if (State != TorrentState.Downloading || !peer.Ready || peer.PeerChoking || !peer.AmInterested)
+        if (Seeding || !peer.Ready || peer.PeerChoking || !peer.AmInterested)
             return;
 
-        int room = _config.MaxRequestsPerPeer - peer.Outstanding;
+        int room = _options.Torrent.MaxRequestsPerPeer - peer.Outstanding;
         if (room <= 0)
             return;
 
@@ -364,14 +561,14 @@ public sealed class TorrentFsm
             return;
 
         peer.Outstanding += picked;
-        output.Add(new SendToPeer(id, new RequestBlocks(blocks)));
+        peer.Ref.Tell(new RequestBlocks(blocks));
     }
 
     // ---------------------------------------------------------------- choking
 
-    private void RunChoker(List<TorrentCommand> output)
+    private void RunChoker()
     {
-        bool seeding = State == TorrentState.Seeding;
+        bool seeding = Seeding;
         var candidates = new List<ChokeCandidate>();
 
         foreach ((int id, PeerInfo peer) in _peers)
@@ -396,17 +593,242 @@ public sealed class TorrentFsm
                 continue;
 
             peer.AmChoking = shouldChoke;
-            output.Add(new SendToPeer(candidate.PeerId, new SetChoking(shouldChoke)));
+            peer.Ref.Tell(new SetChoking(shouldChoke));
         }
     }
 
     // Don't make a newly interested peer wait for the next round when there is a free slot.
-    private void UnchokeIfSlotFree(int id, PeerInfo peer, List<TorrentCommand> output)
+    private void UnchokeIfSlotFree(PeerInfo peer)
     {
-        if (!peer.Ready || !peer.AmChoking || _peers.Values.Count(p => !p.AmChoking) >= _config.UnchokeSlots)
+        if (!peer.Ready || !peer.AmChoking || _peers.Values.Count(p => !p.AmChoking) >= _options.Torrent.UnchokeSlots)
             return;
 
         peer.AmChoking = false;
-        output.Add(new SendToPeer(id, new SetChoking(false)));
+        peer.Ref.Tell(new SetChoking(false));
+    }
+
+    // ---------------------------------------------------------------- peers
+
+    private void AdmitOrQueue(IDuplexPipe pipe, bool isInitiator)
+    {
+        switch (StateName)
+        {
+            case TorrentState.Downloading or TorrentState.Seeding:
+                AddPeerNow(pipe, isInitiator);
+                break;
+
+            case TorrentState.Error:
+                CompleteQuietly(pipe);
+                break;
+
+            default:
+                _waitingPeers.Add((pipe, isInitiator));   // admitted once the torrent is running
+                break;
+        }
+    }
+
+    private void AdmitWaitingPeers()
+    {
+        (IDuplexPipe Pipe, bool IsInitiator)[] waiting = [.. _waitingPeers];
+        _waitingPeers.Clear();
+
+        foreach ((IDuplexPipe pipe, bool isInitiator) in waiting)
+            AddPeerNow(pipe, isInitiator);
+    }
+
+    private void AddPeerNow(IDuplexPipe pipe, bool isInitiator)
+    {
+        if (_peers.Count >= _options.MaxPeers)
+        {
+            CompleteQuietly(pipe);
+            return;
+        }
+
+        int id = ++_nextPeerId;
+        IActorRef peer = Context.ActorOf(_peerProps(id, Self, pipe, isInitiator), $"peer-{id}");
+
+        Context.Watch(peer);
+        _peers[id] = new PeerInfo(peer);
+        peer.Tell(new SocketConnected());
+    }
+
+    // The real peer: a PeerFsm over a PeerConnection that delivers its events straight into the peer actor's mailbox.
+    // `window` bounds how many unacknowledged events may be in flight, which is the backpressure into TCP.
+    private Props DefaultPeerProps(int id, IActorRef owner, IDuplexPipe pipe, bool isInitiator)
+    {
+        Torrent torrent = _torrent;
+        byte[] peerId = _peerId;
+        PeerTimeouts timeouts = _options.Peer;
+        Func<TimeSpan> clock = _clock;
+        int window = _options.PeerInboundWindow;
+        int maxMessageLength = MaxMessageLength;
+
+        Func<IActorRef, IPeerWire> wireFactory = self => new PeerConnection(
+            pipe,
+            input =>
+            {
+                self.Tell(input);
+                return ValueTask.CompletedTask;
+            },
+            maxMessageLength: maxMessageLength,
+            inboundWindow: window);
+
+        return Props.Create(() => new PeerFsm(id, owner, torrent, peerId, isInitiator, timeouts, clock, wireFactory));
+    }
+
+    private void ConnectTo(IReadOnlyList<IPEndPoint> endpoints)
+    {
+        if (_connector is null)
+            return;
+
+        IActorRef self = Self;
+
+        foreach (IPEndPoint endpoint in endpoints)
+        {
+            if (_peers.Count + _connecting + _waitingPeers.Count >= _options.MaxPeers)
+                break;
+
+            // Each endpoint is tried once per run; a refused peer is not retried on every announce.
+            if (!_triedEndpoints.Add(endpoint))
+                continue;
+
+            _connecting++;
+            _ = Task.Run(async () =>
+            {
+                IDuplexPipe pipe = null;
+                try
+                {
+                    pipe = await _connector.ConnectAsync(endpoint, _cts.Token).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    // connectors must not throw; if one does, treat it as a failed connection
+                }
+
+                self.Tell(pipe is null ? new ConnectFailed() : new ConnectSucceeded(pipe));
+            });
+        }
+    }
+
+    private static void CompleteQuietly(IDuplexPipe pipe)
+    {
+        try
+        {
+            pipe.Input.Complete();
+            pipe.Output.Complete();
+        }
+        catch (Exception)
+        {
+            // nothing useful to do about a transport that fails to close
+        }
+    }
+
+    // ---------------------------------------------------------------- tracker
+
+    // Sends the latest totals, then the optional message, so every announce reports current numbers.
+    private void TellTracker(object message)
+    {
+        if (_tracker is null)
+            return;
+
+        _tracker.Tell(new StatsUpdate(_uploaded, _downloaded, Left));
+        if (message is not null)
+            _tracker.Tell(message);
+    }
+
+    // ---------------------------------------------------------------- background work (results come back as messages)
+
+    private void HashCheck()
+    {
+        IActorRef self = Self;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                Bitfield have = _store.IsNew
+                    ? new Bitfield(_torrent.PieceCount)
+                    : await PieceScanner.ScanAsync(_torrent, _store, _cts.Token).ConfigureAwait(false);
+
+                self.Tell(new HashCheckFinished(have));
+            }
+            catch (OperationCanceledException)
+            {
+                // stopping
+            }
+            catch (Exception ex)
+            {
+                self.Tell(new StorageFailed(ex.Message));
+            }
+        });
+    }
+
+    private void VerifyAndStore(int piece, byte[] buffer, int length)
+    {
+        IActorRef self = Self;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                byte[] hash = SHA1.HashData(buffer.AsSpan(0, length));
+                bool matches = _torrent.Pieces.Matches(piece, hash);
+
+                if (matches)
+                {
+                    IoResult write = await _store.WriteAsync(
+                        (long)piece * _torrent.PieceLength, buffer.AsMemory(0, length), _cts.Token).ConfigureAwait(false);
+
+                    if (!write.Success)
+                    {
+                        self.Tell(new StorageFailed(write.Error));
+                        return;
+                    }
+                }
+
+                self.Tell(new PieceStored(piece, matches));
+            }
+            catch (OperationCanceledException)
+            {
+                // stopping
+            }
+            catch (Exception ex)
+            {
+                self.Tell(new StorageFailed(ex.Message));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+        });
+    }
+
+    private void ServeBlock(PeerInfo peer, int piece, int begin, int length)
+    {
+        IActorRef self = Self;
+        IActorRef target = peer.Ref;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                byte[] data = new byte[length];
+                IoResult read = await _store.ReadAsync(
+                    (long)piece * _torrent.PieceLength + begin, data, _cts.Token).ConfigureAwait(false);
+
+                if (read.Success)
+                    target.Tell(new Peers.ServeBlock(piece, begin, data));
+                else
+                    self.Tell(new StorageFailed(read.Error));
+            }
+            catch (OperationCanceledException)
+            {
+                // stopping
+            }
+            catch (Exception ex)
+            {
+                self.Tell(new StorageFailed(ex.Message));
+            }
+        });
     }
 }
