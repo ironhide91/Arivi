@@ -83,4 +83,9 @@ public sealed class BencodeDocument
     {
         return _data.Span.Slice(offset, length);
     }
+
+    internal ReadOnlySpan<byte> GetSpan(int offset)
+    {
+        return _data.Span[offset..];
+    }
 }
