@@ -235,7 +235,7 @@ public readonly struct BencodeNode
 
     private int GetStringHeaderLength(int offset)
     {
-        ReadOnlySpan<byte> data = _document.GetSpan(offset, int.MaxValue);
+        ReadOnlySpan<byte> data = _document.GetSpan(offset);
         int colon = data.IndexOf((byte)':');
 
         if (colon < 0)
