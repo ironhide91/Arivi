@@ -57,6 +57,64 @@ internal sealed class FailingStore(IPieceStore inner, int allowedWrites) : IPiec
 
     public ValueTask<IoResult> ReadAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default) =>
         inner.ReadAsync(offset, destination, cancellationToken);
+
+    public ValueTask<IoResult> FlushAsync(CancellationToken cancellationToken = default) => inner.FlushAsync(cancellationToken);
+
+    public string Fingerprint() => inner.Fingerprint();
+}
+
+/// <summary>Wraps a store and counts reads, to prove how much of the data a startup actually hashed.</summary>
+internal sealed class CountingStore(IPieceStore inner) : IPieceStore
+{
+    private int _reads;
+
+    public int Reads => Volatile.Read(ref _reads);
+
+    public bool IsNew => inner.IsNew;
+
+    public ValueTask<IoResult> WriteAsync(long offset, ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default) =>
+        inner.WriteAsync(offset, data, cancellationToken);
+
+    public ValueTask<IoResult> ReadAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref _reads);
+        return inner.ReadAsync(offset, destination, cancellationToken);
+    }
+
+    public ValueTask<IoResult> FlushAsync(CancellationToken cancellationToken = default) => inner.FlushAsync(cancellationToken);
+
+    public string Fingerprint() => inner.Fingerprint();
+}
+
+/// <summary>A resume store whose answers and timing the test controls, and which records what it was asked to save.</summary>
+internal sealed class RecordingResumeStore : IResumeStore
+{
+    private readonly object _gate = new();
+    private readonly List<(Arivi.Wire.Bitfield Have, string Fingerprint)> _saves = [];
+
+    /// <summary>What <see cref="LoadAsync"/> returns (null for "no record").</summary>
+    public Arivi.Wire.Bitfield ToLoad { get; set; }
+
+    /// <summary>When set, saves wait for it before completing.</summary>
+    public TaskCompletionSource Gate { get; set; }
+
+    public IReadOnlyList<(Arivi.Wire.Bitfield Have, string Fingerprint)> Saves { get { lock (_gate) return [.. _saves]; } }
+
+    public ValueTask<Arivi.Wire.Bitfield> LoadAsync(Arivi.MetaInfo.Torrent torrent, string fingerprint, CancellationToken cancellationToken = default) =>
+        new(ToLoad);
+
+    public async ValueTask<IoResult> SaveAsync(Arivi.MetaInfo.Torrent torrent, Arivi.Wire.Bitfield have, string fingerprint, CancellationToken cancellationToken = default)
+    {
+        if (Gate is { } gate)
+            await gate.Task;
+
+        lock (_gate)
+            _saves.Add((have, fingerprint));
+
+        return IoResult.Ok;
+    }
+
+    public ValueTask<IoResult> DeleteAsync(Arivi.MetaInfo.Torrent torrent, CancellationToken cancellationToken = default) => new(IoResult.Ok);
 }
 
 internal sealed class TempDirectory : IDisposable

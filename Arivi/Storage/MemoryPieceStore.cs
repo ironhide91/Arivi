@@ -40,5 +40,10 @@ public sealed class MemoryPieceStore : IPieceStore
         return new ValueTask<IoResult>(IoResult.Ok);
     }
 
+    public ValueTask<IoResult> FlushAsync(CancellationToken cancellationToken = default) => new(IoResult.Ok);
+
+    // Memory has no files to inspect; the length at least distinguishes stores of different torrents.
+    public string Fingerprint() => $"memory:{_data.Length}";
+
     private bool InRange(long offset, int length) => offset >= 0 && offset <= _data.Length - length;
 }

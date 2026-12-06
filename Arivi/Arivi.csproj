@@ -4,4 +4,8 @@
     <PackageReference Include="Akka" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Arivi.Tests" />
+  </ItemGroup>
+
 </Project>

@@ -25,13 +25,15 @@ public sealed class TorrentSession : IAsyncDisposable
     /// <param name="tracker">Null for no tracker (peers then come only from <see cref="AddPeer"/>).</param>
     /// <param name="connector">Null to never dial out.</param>
     /// <param name="system">The actor system to run in. If null, the session creates and owns one.</param>
+    /// <param name="resumeStore">Where verified-piece records are kept so restarts skip re-hashing; null to always re-hash.</param>
     public TorrentSession(
         Torrent torrent,
         IPieceStore store,
         ITrackerClient tracker = null,
         IPeerConnector connector = null,
         SessionOptions options = null,
-        ActorSystem system = null)
+        ActorSystem system = null,
+        IResumeStore resumeStore = null)
     {
         options ??= new SessionOptions();
         _ownsSystem = system is null;
@@ -42,7 +44,7 @@ public sealed class TorrentSession : IAsyncDisposable
         SessionStatus status = _status;
 
         _actor = _system.ActorOf(
-            Props.Create(() => new TorrentFsm(torrent, store, tracker, connector, options, status, clock)),
+            Props.Create(() => new TorrentFsm(torrent, store, tracker, connector, options, status, clock, resumeStore)),
             "torrent-" + Guid.NewGuid().ToString("N")[..8]);
     }
 
@@ -74,7 +76,10 @@ public sealed class TorrentSession : IAsyncDisposable
         return true;
     }
 
-    /// <summary>Disconnects everyone and tells the trackers we are leaving. The session stays usable for <see cref="Start"/>.</summary>
+    /// <summary>
+    /// Disconnects everyone, tells the trackers we are leaving, and (if there is a resume store) waits for the final resume
+    /// record to be written. Call this before disposing for a clean, fast restart. The session stays usable for <see cref="Start"/>.
+    /// </summary>
     public async Task StopAsync()
     {
         try

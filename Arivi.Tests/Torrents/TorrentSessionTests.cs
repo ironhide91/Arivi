@@ -271,4 +271,87 @@ public class TorrentSessionTests
         await Wait.UntilAsync(() => tracker.Events.Contains(AnnounceEvent.Stopped), "the Stopped announce");
         Assert.Equal(TorrentState.Stopped, await Wait.ForAsync(session.Finished, "finished to be signalled"));
     }
+
+    // ---------------------------------------------------------------- restarting on real files with resume data
+
+    private static readonly byte[] BigContent = TestTorrents.Content(40 * 16384);       // 40 pieces of 16 KiB
+    private static readonly Torrent BigTorrent = TestTorrents.Single(BigContent, 16384, "big.bin");
+
+    // One run of the torrent against files and a resume directory on disk: start, wait until it is seeding, stop cleanly.
+    private static async Task<(long Downloaded, int Reads)> RunOnDiskAsync(string downloads, string resumeDirectory, bool withSeeder)
+    {
+        Assert.True(DiskPieceStore.TryOpen(BigTorrent, downloads, out DiskPieceStore disk).Success);
+        using (disk)
+        {
+            var counted = new CountingStore(disk);
+            await using var session = new TorrentSession(
+                BigTorrent, counted, options: FastOptions(), resumeStore: new FileResumeStore(resumeDirectory));
+
+            if (withSeeder)
+            {
+                (IDuplexPipe ours, IDuplexPipe theirs) = Link();
+                session.AddPeer(ours, isInitiator: true);
+                _ = FakePeers.RunSeederAsync(BigTorrent, BigContent, theirs);
+            }
+
+            session.Start();
+            Assert.Equal(TorrentState.Seeding, await Wait.ForAsync(session.Finished, "the torrent to be complete"));
+            await session.StopAsync();                       // waits for the final resume record
+
+            return (session.Downloaded, counted.Reads);
+        }
+    }
+
+    [Fact]
+    public async Task ARestartTrustsItsResumeRecordInsteadOfHashingEverything()
+    {
+        using var temp = new TempDirectory();
+        string resume = Path.Combine(temp.Path, "resume");
+
+        (long firstDownload, _) = await RunOnDiskAsync(temp.Path, resume, withSeeder: true);
+        Assert.Equal(BigContent.Length, firstDownload);
+        Assert.True(File.Exists(new FileResumeStore(resume).PathFor(BigTorrent)));
+
+        (long secondDownload, int reads) = await RunOnDiskAsync(temp.Path, resume, withSeeder: false);
+
+        Assert.Equal(0, secondDownload);                     // nothing to fetch...
+        Assert.InRange(reads, 1, 8);                         // ...and only a spot check was read, not all 40 pieces
+        Assert.Equal(BigContent, await File.ReadAllBytesAsync(Path.Combine(temp.Path, "big.bin")));
+    }
+
+    [Fact]
+    public async Task AFileTouchedBehindOurBackInvalidatesTheResumeRecord()
+    {
+        using var temp = new TempDirectory();
+        string resume = Path.Combine(temp.Path, "resume");
+        await RunOnDiskAsync(temp.Path, resume, withSeeder: true);
+
+        string file = Path.Combine(temp.Path, "big.bin");
+        File.SetLastWriteTimeUtc(file, File.GetLastWriteTimeUtc(file).AddHours(1));
+
+        (long downloaded, int reads) = await RunOnDiskAsync(temp.Path, resume, withSeeder: false);
+
+        Assert.Equal(0, downloaded);
+        Assert.Equal(40, reads);                             // the record no longer applied, so every piece was hashed
+    }
+
+    [Fact]
+    public async Task CorruptionThatKeepsTheSameTimestampIsStillCaughtAndRepaired()
+    {
+        using var temp = new TempDirectory();
+        string resume = Path.Combine(temp.Path, "resume");
+        await RunOnDiskAsync(temp.Path, resume, withSeeder: true);
+
+        // Damage the start of piece 0 and put the timestamp back: size and time both match the saved fingerprint.
+        string file = Path.Combine(temp.Path, "big.bin");
+        DateTime original = File.GetLastWriteTimeUtc(file);
+        await using (var stream = new FileStream(file, FileMode.Open, FileAccess.Write))
+            await stream.WriteAsync(new byte[100]);
+        File.SetLastWriteTimeUtc(file, original);
+
+        (long downloaded, _) = await RunOnDiskAsync(temp.Path, resume, withSeeder: true);
+
+        Assert.Equal(16384, downloaded);                     // exactly the damaged piece was fetched again
+        Assert.Equal(BigContent, await File.ReadAllBytesAsync(file));
+    }
 }

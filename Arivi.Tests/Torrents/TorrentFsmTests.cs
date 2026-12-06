@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO.Pipelines;
 using System.Linq;
 using System.Net;
+using System.Threading.Tasks;
 using Akka.Actor;
 using Akka.TestKit;
 using Arivi.MetaInfo;
@@ -35,6 +36,7 @@ public class TorrentFsmTests(ITestOutputHelper output) : ArivaTestKit(output)
     {
         public TestFSMRef<TorrentFsm, TorrentState, TorrentData> Fsm { get; init; }
         public MemoryPieceStore Store { get; init; }
+        public CountingStore Counted { get; init; }
         public SessionStatus Status { get; init; }
         public ScriptedTrackerClient Tracker { get; init; }
         public FakeConnector Connector { get; init; }
@@ -46,14 +48,18 @@ public class TorrentFsmTests(ITestOutputHelper output) : ArivaTestKit(output)
         TorrentConfig config = null,
         byte[] storeContent = null,
         bool tracked = false,
-        bool dials = false)
+        bool dials = false,
+        IResumeStore resume = null,
+        SessionOptions options = null)
     {
         Torrent torrent = tracked ? TrackedTorrent : Torrent;
         var store = new MemoryPieceStore(torrent, storeContent);
+        var counted = new CountingStore(store);
         var status = new SessionStatus();
         var tracker = tracked ? new ScriptedTrackerClient() : null;
         var connector = dials ? new FakeConnector((_, _) => { }) : null;   // the far end of a dialled connection is not needed here
-        var options = new SessionOptions { RandomSeed = 1, Torrent = config ?? new TorrentConfig() };
+        options ??= new SessionOptions();
+        options = options with { RandomSeed = 1, Torrent = config ?? options.Torrent };
 
         Rig rig = null;
         Func<TimeSpan> clock = Clock.Read;
@@ -64,11 +70,12 @@ public class TorrentFsmTests(ITestOutputHelper output) : ArivaTestKit(output)
             return Props.Create(() => new ForwardActor(probe));
         };
 
-        Props props = Props.Create(() => new TorrentFsm(torrent, store, tracker, connector, options, status, clock, peerProps));
+        Props props = Props.Create(() => new TorrentFsm(torrent, counted, tracker, connector, options, status, clock, resume, peerProps));
         rig = new Rig
         {
             Fsm = new TestFSMRef<TorrentFsm, TorrentState, TorrentData>(Sys, props),
             Store = store,
+            Counted = counted,
             Status = status,
             Tracker = tracker,
             Connector = connector,
@@ -99,9 +106,9 @@ public class TorrentFsmTests(ITestOutputHelper output) : ArivaTestKit(output)
 
     private void AwaitState(Rig rig, TorrentState state) => AwaitAssert(() => Assert.Equal(state, rig.Fsm.StateName));
 
-    private Rig Downloading(TorrentConfig config = null, byte[] storeContent = null, bool tracked = false)
+    private Rig Downloading(TorrentConfig config = null, byte[] storeContent = null, bool tracked = false, IResumeStore resume = null)
     {
-        Rig rig = Make(config, storeContent, tracked);
+        Rig rig = Make(config, storeContent, tracked, resume: resume);
         rig.Fsm.Tell(new StartRequested());
         AwaitState(rig, TorrentState.Downloading);
         return rig;
@@ -525,5 +532,122 @@ public class TorrentFsmTests(ITestOutputHelper output) : ArivaTestKit(output)
         // Peers that heard nothing new keep their previous state, so count the net result from the torrent's own bookkeeping.
         int stillUnchoked = ids.Count(peer => lastSeen[peer]);
         Assert.InRange(stillUnchoked, 0, 3);
+    }
+
+    // ---------------------------------------------------------------- resume data
+
+    [Fact]
+    public void UsesResumeDataInsteadOfHashingEverything()
+    {
+        var resume = new RecordingResumeStore { ToLoad = PiecesOf(0, 1) };
+        Rig rig = Make(storeContent: ContentWith(0, 1), resume: resume);
+
+        rig.Fsm.Tell(new StartRequested());
+
+        AwaitState(rig, TorrentState.Downloading);
+        Assert.Equal(2, rig.Actor.Have.Count);
+        Assert.Equal(2, rig.Counted.Reads);                       // only the claimed pieces were spot-checked; a full scan reads all 4
+    }
+
+    [Fact]
+    public void FallsBackToHashingEverythingWhenTheResumeDataIsWrong()
+    {
+        var resume = new RecordingResumeStore { ToLoad = PiecesOf(AllPieces) };       // claims pieces the disk does not have
+        Rig rig = Make(storeContent: ContentWith(0), resume: resume);
+
+        rig.Fsm.Tell(new StartRequested());
+
+        AwaitState(rig, TorrentState.Downloading);
+        Assert.Equal(1, rig.Actor.Have.Count);                    // the truth, not the claim
+        Assert.True(rig.Actor.Have.Get(0));
+        Assert.True(rig.Counted.Reads > 4);                       // the failed spot check plus the full scan
+    }
+
+    [Fact]
+    public void HashesEverythingWhenThereIsNoResumeRecord()
+    {
+        Rig rig = Make(storeContent: ContentWith(0, 1), resume: new RecordingResumeStore());
+
+        rig.Fsm.Tell(new StartRequested());
+
+        AwaitState(rig, TorrentState.Downloading);
+        Assert.Equal(2, rig.Actor.Have.Count);
+        Assert.Equal(4, rig.Counted.Reads);
+    }
+
+    [Fact]
+    public void SavesResumeDataAfterTheStartupScanAndThenOnlyWhenPiecesChange()
+    {
+        var resume = new RecordingResumeStore();
+        Rig rig = Downloading(resume: resume);
+
+        AwaitAssert(() => Assert.Single(resume.Saves));           // the result of the startup scan is recorded straight away
+        Assert.Equal(0, resume.Saves[0].Have.Count);
+        Assert.Equal($"memory:{Content.Length}", resume.Saves[0].Fingerprint);
+
+        int peer = Join(rig, AllPieces);
+        Notify(rig, peer, new UnchokedUs());
+        DeliverPiece(rig, peer, 0);
+        AwaitAssert(() => Assert.True(rig.Actor.Have.Get(0)));
+
+        Advance(5_000);                                           // too soon after the last save
+        Assert.Single(resume.Saves);
+
+        Advance(5_000);                                           // the 10 s interval has passed
+        AwaitAssert(() => Assert.Equal(2, resume.Saves.Count));
+        Assert.True(resume.Saves[1].Have.Get(0));
+
+        Advance(30_000);                                          // nothing changed since: nothing to save
+        Assert.Equal(2, resume.Saves.Count);
+    }
+
+    [Fact]
+    public void SavesStraightAwayWhenTheDownloadCompletes()
+    {
+        var resume = new RecordingResumeStore();
+        Rig rig = Downloading(resume: resume);
+        int peer = Join(rig, 0, 1, 2);
+        Notify(rig, peer, new UnchokedUs());
+
+        foreach (int piece in AllPieces)
+        {
+            Notify(rig, peer, new HaveReceived(piece));
+            DeliverPiece(rig, peer, piece);
+        }
+
+        AwaitState(rig, TorrentState.Seeding);
+        AwaitAssert(() => Assert.True(resume.Saves.Last().Have.IsComplete));
+    }
+
+    [Fact]
+    public void StopOnlyAnswersOnceTheFinalResumeRecordIsWritten()
+    {
+        var resume = new RecordingResumeStore();
+        Rig rig = Downloading(resume: resume);
+        AwaitAssert(() => Assert.Single(resume.Saves));
+        int peer = Join(rig, AllPieces);
+        Notify(rig, peer, new UnchokedUs());
+        DeliverPiece(rig, peer, 0);
+        AwaitAssert(() => Assert.True(rig.Actor.Have.Get(0)));
+
+        resume.Gate = new TaskCompletionSource();                 // the disk is slow
+        rig.Fsm.Tell(new StopRequested());
+
+        Assert.Equal(TorrentState.Stopped, rig.Fsm.StateName);
+        ExpectNoMsg(TimeSpan.FromMilliseconds(250));              // no Done yet: the save is still in flight
+
+        resume.Gate.SetResult();
+        ExpectMsg<Akka.Done>();
+        Assert.True(resume.Saves.Last().Have.Get(0));             // the piece verified since the last save made it in
+    }
+
+    [Fact]
+    public void WithoutAResumeStoreStopAnswersImmediately()
+    {
+        Rig rig = Downloading();
+
+        rig.Fsm.Tell(new StopRequested());
+
+        ExpectMsg<Akka.Done>();
     }
 }

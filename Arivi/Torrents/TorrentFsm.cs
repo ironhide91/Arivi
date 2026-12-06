@@ -64,6 +64,7 @@ public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
     private readonly SessionOptions _options;
     private readonly SessionStatus _status;
     private readonly Func<TimeSpan> _clock;
+    private readonly IResumeStore _resume;
     private readonly PeerPropsFactory _peerProps;
     private readonly Random _random;
     private readonly byte[] _peerId;
@@ -83,9 +84,19 @@ public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
     private int _nextPeerId;
     private int _connecting;
 
+    // Resume data: written when verified pieces change (at most every ResumeSaveIntervalMs) and when the torrent stops or
+    // finishes. One save runs at a time; the actor only starts them and hears when they are done.
+    private bool _resumeDirty;
+    private bool _resumeSaving;
+    private TimeSpan _lastResumeSave;
+    private IActorRef _stopAsker;
+
+    private sealed record ResumeSaved;
+
     /// <param name="tracker">Null for no tracker (peers then come only from <see cref="AddPeer"/>).</param>
     /// <param name="connector">Null to never dial out.</param>
     /// <param name="clock">A monotonic clock handed to peer actors, injectable so tests control time.</param>
+    /// <param name="resumeStore">Where verified-piece records are kept; null to always hash existing data on start.</param>
     /// <param name="peerProps">How to build a peer actor; null for the real thing.</param>
     public TorrentFsm(
         Torrent torrent,
@@ -95,6 +106,7 @@ public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
         SessionOptions options,
         SessionStatus status,
         Func<TimeSpan> clock,
+        IResumeStore resumeStore = null,
         PeerPropsFactory peerProps = null)
     {
         _torrent = torrent;
@@ -103,6 +115,7 @@ public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
         _options = options;
         _status = status;
         _clock = clock;
+        _resume = resumeStore;
         _peerProps = peerProps ?? DefaultPeerProps;
 
         _random = options.RandomSeed is { } seed ? new Random(seed) : new Random();
@@ -238,6 +251,10 @@ public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
         }
 
         TellTracker(new TrackerStart());
+
+        _resumeDirty = true;        // a full scan is expensive: record its result straight away
+        SaveResume();
+
         return GoTo(_picker.IsComplete ? TorrentState.Seeding : TorrentState.Downloading);
     }
 
@@ -274,6 +291,10 @@ public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
                     TryRequest(id, info);
 
                 TellTracker(null);   // refresh the totals the tracker will report
+
+                if (_resumeDirty && _clock() - _lastResumeSave >= TimeSpan.FromMilliseconds(_options.ResumeSaveIntervalMs))
+                    SaveResume();
+
                 return Stay();
 
             case ChokeRound:
@@ -305,6 +326,9 @@ public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
             case ConnectFailed:
                 _connecting--;
                 return Stay();
+
+            case ResumeSaved:
+                return OnResumeSaved();
 
             default:
                 return Stay();   // stale results and notifications from a torrent that has since stopped
@@ -349,6 +373,15 @@ public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
         if (wasRunning)
             TellTracker(new TrackerStop());
 
+        if (wasRunning && _resume is not null)
+        {
+            // Answer only once the final resume record is on disk, so a caller that disposes right after StopAsync loses nothing.
+            _stopAsker = Sender;
+            _resumeDirty = true;
+            SaveResume();
+            return GoTo(TorrentState.Stopped).Using(new TorrentData());
+        }
+
         return GoTo(TorrentState.Stopped).Using(new TorrentData()).Replying(Akka.Done.Instance);
     }
 
@@ -358,7 +391,10 @@ public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
         ReleaseEverything("Torrent failed");
 
         if (wasRunning)
+        {
             TellTracker(new TrackerStop());
+            SaveResume();       // the verified pieces are still good
+        }
 
         return GoTo(TorrentState.Error).Using(new TorrentData { Error = error });
     }
@@ -504,6 +540,7 @@ public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
         if (stored.Ok)
         {
             _haveBytes += _torrent.GetPieceSize(stored.Piece);
+            _resumeDirty = true;
 
             foreach (PeerInfo peer in _peers.Values)
             {
@@ -515,6 +552,7 @@ public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
             {
                 finished = true;
                 TellTracker(new TrackerCompleted());
+                SaveResume();
 
                 foreach ((int id, PeerInfo peer) in _peers)
                 {
@@ -736,6 +774,63 @@ public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
             _tracker.Tell(message);
     }
 
+    // ---------------------------------------------------------------- resume data
+
+    // Flushes the stored pieces to disk first, so the record never claims a piece that a power cut could still lose,
+    // then saves the set of verified pieces with the content fingerprint taken after the flush.
+    private void SaveResume()
+    {
+        if (_resume is null || _resumeSaving)
+            return;
+
+        _resumeSaving = true;
+        _resumeDirty = false;
+        Bitfield snapshot = _picker.Have.Clone();
+        IActorRef self = Self;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                IoResult flush = await _store.FlushAsync(_cts.Token).ConfigureAwait(false);
+                if (flush.Success)
+                    await _resume.SaveAsync(_torrent, snapshot, _store.Fingerprint(), _cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // stopping
+            }
+            catch (Exception)
+            {
+                // resume data is an optimisation: a failed save only costs a slower next start
+            }
+            finally
+            {
+                self.Tell(new ResumeSaved());
+            }
+        });
+    }
+
+    private State<TorrentState, TorrentData> OnResumeSaved()
+    {
+        _resumeSaving = false;
+        _lastResumeSave = _clock();
+
+        if (_stopAsker is null)
+            return Stay();
+
+        // A stop is waiting for the final record. If pieces were verified while a save was in flight, save once more.
+        if (_resumeDirty)
+        {
+            SaveResume();
+            return Stay();
+        }
+
+        _stopAsker.Tell(Akka.Done.Instance);
+        _stopAsker = null;
+        return Stay();
+    }
+
     // ---------------------------------------------------------------- background work (results come back as messages)
 
     private void HashCheck()
@@ -748,7 +843,8 @@ public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
             {
                 Bitfield have = _store.IsNew
                     ? new Bitfield(_torrent.PieceCount)
-                    : await PieceScanner.ScanAsync(_torrent, _store, _cts.Token).ConfigureAwait(false);
+                    : await TryResumeAsync().ConfigureAwait(false)
+                      ?? await PieceScanner.ScanAsync(_torrent, _store, _cts.Token).ConfigureAwait(false);
 
                 self.Tell(new HashCheckFinished(have));
             }
@@ -761,6 +857,21 @@ public sealed class TorrentFsm : FSM<TorrentState, TorrentData>
                 self.Tell(new StorageFailed(ex.Message));
             }
         });
+    }
+
+    // Saved verified-piece records are a hint, not a promise: they are only used if the files are exactly as we left them
+    // (the fingerprint) and a few of the claimed pieces still hash correctly. Otherwise null, and everything is hashed.
+    private async Task<Bitfield> TryResumeAsync()
+    {
+        if (_resume is null)
+            return null;
+
+        Bitfield saved = await _resume.LoadAsync(_torrent, _store.Fingerprint(), _cts.Token).ConfigureAwait(false);
+        if (saved is null)
+            return null;
+
+        bool plausible = await PieceScanner.SpotCheckAsync(_torrent, _store, saved, _options.ResumeSpotChecks, _cts.Token).ConfigureAwait(false);
+        return plausible ? saved : null;
     }
 
     private void VerifyAndStore(int piece, byte[] buffer, int length)

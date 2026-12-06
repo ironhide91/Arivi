@@ -25,4 +25,16 @@ public interface IPieceStore
 
     /// <summary>Fills <paramref name="destination"/> completely, or fails.</summary>
     ValueTask<IoResult> ReadAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Makes everything written so far durable (survives a power cut) and finalises file metadata. Call it before
+    /// recording that pieces are safely stored, for example before saving resume data.
+    /// </summary>
+    ValueTask<IoResult> FlushAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// A short string that changes whenever the stored content may have changed (for files: names, sizes and
+    /// last-write times). Resume data is only trusted if the fingerprint still matches. Null if it cannot be determined.
+    /// </summary>
+    string Fingerprint();
 }
