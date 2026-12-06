@@ -36,7 +36,7 @@ public class FlatBencodeReaderTests
     [Fact]
     public void TraversesNestedListsAndDictionaries()
     {
-        byte[] data = "d4:infod4:name4:test6:lengthi42ee4:listli1e3:twoee e"u8.ToArray();
+        byte[] data = "d4:infod4:name4:test6:lengthi42ee4:listli1e3:twoee"u8.ToArray();
         BencodeDocument document = BencodeReader.Parse(data);
 
         Assert.True(document.Root.TryGetValue("info"u8, out BencodeNode info));
