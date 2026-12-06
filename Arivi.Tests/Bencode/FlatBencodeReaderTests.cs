@@ -120,4 +120,25 @@ public class FlatBencodeReaderTests
         Assert.Equal("Trailing data after the root value", error);
         Assert.Equal(3, offset);
     }
+
+    [Fact]
+    public void ProducesTheSameValuesAsTheExistingObjectTreeParser()
+    {
+        byte[] data = "d4:infod4:name4:test6:lengthi42ee4:listli1e3:twoee"u8.ToArray();
+
+        Arivi.Bencode.ParseResult legacy = Arivi.Bencode.BencodeReader.Parse(data);
+        BencodeDocument flat = BencodeReader.Parse(data);
+
+        Assert.True(legacy.Success);
+        Assert.True(((Arivi.Bencode.BDictionary)legacy.Document.Root).TryGetValue("info"u8, out Arivi.Bencode.BDictionary legacyInfo));
+        Assert.True(flat.Root.TryGetValue("info"u8, out BencodeNode flatInfo));
+
+        Assert.True(legacyInfo.TryGetValue("name"u8, out Arivi.Bencode.BString legacyName));
+        Assert.True(flatInfo.TryGetValue("name"u8, out BencodeNode flatName));
+        Assert.Equal(legacyName.Span.ToArray(), flatName.StringValue.ToArray());
+
+        Assert.True(legacyInfo.TryGetValue("length"u8, out Arivi.Bencode.BInteger legacyLength));
+        Assert.True(flatInfo.TryGetValue("length"u8, out BencodeNode flatLength));
+        Assert.Equal(legacyLength.Value, flatLength.IntegerValue);
+    }
 }
