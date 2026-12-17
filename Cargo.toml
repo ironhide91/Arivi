@@ -1,0 +1,60 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+arivi-bencode = { path = "crates/arivi-bencode" }
+arivi-core = { path = "crates/arivi-core" }
+arivi-protocol = { path = "crates/arivi-protocol" }
+arivi-storage = { path = "crates/arivi-storage" }
+arivi-engine = { path = "crates/arivi-engine" }
+
+# Approved versions. A crate opts in with `name.workspace = true` when first needed.
+tokio = "1.54"       # async runtime (protocol, engine)
+bytes = "1.12"       # cheaply shareable network buffers
+thiserror = "2.0"    # library error types
+anyhow = "1.0"       # application-level errors only
+tracing = "0.1"      # diagnostics
+tracing-subscriber = "0.3"
+sha1 = "0.11"        # v1 piece and info hashes
+sha2 = "0.11"        # v2 SHA-256
+proptest = "1.12"
+criterion = "0.8"
+gpui = "0.3"         # Milestone 11
+gpui_platform = "0.3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+
+[package]
+name = "arivi"
+description = "A BitTorrent client written in safe Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+arivi-engine.workspace = true
+
+[lints]
+workspace = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

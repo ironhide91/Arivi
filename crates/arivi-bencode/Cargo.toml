@@ -1,0 +1,12 @@
+[package]
+name = "arivi-bencode"
+description = "Bencode parsing and encoding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

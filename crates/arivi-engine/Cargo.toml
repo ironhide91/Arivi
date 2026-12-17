@@ -1,0 +1,15 @@
+[package]
+name = "arivi-engine"
+description = "Session, torrent lifecycle and scheduling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+arivi-core.workspace = true
+arivi-protocol.workspace = true
+arivi-storage.workspace = true
+
+[lints]
+workspace = true

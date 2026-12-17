@@ -1,0 +1,13 @@
+[package]
+name = "arivi-storage"
+description = "File mapping, disk I/O and hash verification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+arivi-core.workspace = true
+
+[lints]
+workspace = true
