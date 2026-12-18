@@ -4,7 +4,7 @@ Nothing is implemented or interoperability-tested yet.
 
 | BEP | Topic | Status | Note |
 |---|---|---|---|
-| 3 | Protocol | Planned M1-M8 | |
+| 3 | Protocol | Partial | Bencoding done (M1); not interoperability-tested with peers |
 | 5 | DHT | Planned M9 | |
 | 6 | Fast extension | Planned M4 | |
 | 7 | IPv6 tracker | Proposed M5 | Added to your list |
