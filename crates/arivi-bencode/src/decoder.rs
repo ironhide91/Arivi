@@ -95,6 +95,12 @@ impl<'d, 'a> Ref<'d, 'a> {
         &self.doc.input[node.start as usize..node.end as usize]
     }
 
+    /// Where this value's encoding sits in the input.
+    pub fn range(self) -> std::ops::Range<usize> {
+        let node = self.node();
+        node.start as usize..node.end as usize
+    }
+
     /// The integer, if this is one.
     pub fn as_int(self) -> Option<i64> {
         match self.node().kind {

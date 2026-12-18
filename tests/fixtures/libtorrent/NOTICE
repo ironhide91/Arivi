@@ -1,0 +1,3 @@
+These .torrent files come from the libtorrent test suite (RC_2_1, test/test_torrents),
+which is distributed under the BSD 3-Clause license: https://github.com/arvidn/libtorrent
+Several are deliberately malformed.

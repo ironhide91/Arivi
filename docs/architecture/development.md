@@ -13,3 +13,7 @@ Distro Rust packages omit the runtimes: install `libclang-rt-<n>-dev` and copy `
     cd fuzz && RUSTFLAGS='-Zsanitizer=memory -Zsanitizer-memory-track-origins' \
       cargo build --release --bin replay --target x86_64-unknown-linux-gnu -Zbuild-std
     target/x86_64-unknown-linux-gnu/release/replay corpus/parse/*   # MemorySanitizer
+
+Fuzz targets exist for `arivi-bencode` (`parse`), `arivi-core` (`torrent`) and `arivi-protocol` (`magnet`). Each has a `replay` binary
+for MemorySanitizer, built as shown above from that crate's `fuzz` directory. Seed corpora are the libtorrent fixtures and a few magnet links.
+Allocation tests: `cargo test -p <crate> --test allocations -- --nocapture`.
