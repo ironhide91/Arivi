@@ -19,3 +19,10 @@ doc = false
 bench = false
 
 [workspace]
+
+[[bin]]
+name = "replay"
+path = "fuzz_targets/replay.rs"
+test = false
+doc = false
+bench = false

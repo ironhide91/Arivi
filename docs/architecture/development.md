@@ -2,3 +2,14 @@
 
 Install Rust with rustup; `rust-toolchain.toml` selects the version. Checks: see CONTRIBUTING.md.
 Testing and benchmarking strategy: overview.md, section 10.
+
+## Sanitizers and fuzzing
+
+Needs a compiler with sanitizer support. `RUSTC_BOOTSTRAP=1` lets a stable compiler use the nightly flags.
+Distro Rust packages omit the runtimes: install `libclang-rt-<n>-dev` and copy `libclang_rt.{asan,lsan,msan}-x86_64.a` to `<sysroot>/lib/rustlib/x86_64-unknown-linux-gnu/lib/librustc-stable_rt.{asan,lsan,msan}.a`. With rustup nightly this is not needed.
+
+    cd crates/arivi-bencode
+    cargo fuzz run -s address parse                 # AddressSanitizer and leaks
+    cd fuzz && RUSTFLAGS='-Zsanitizer=memory -Zsanitizer-memory-track-origins' \
+      cargo build --release --bin replay --target x86_64-unknown-linux-gnu -Zbuild-std
+    target/x86_64-unknown-linux-gnu/release/replay corpus/parse/*   # MemorySanitizer
