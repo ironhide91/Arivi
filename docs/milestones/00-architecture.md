@@ -2,7 +2,7 @@
 
 - [x] libtorrent study and subsystem mapping
 - [x] Workspace skeleton
-- [ ] Architecture review
+- [x] Architecture review
 - [ ] Open questions in ADR 0001 answered
 
 Public APIs are designed per subsystem at the start of its milestone.

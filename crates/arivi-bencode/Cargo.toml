@@ -7,6 +7,16 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+dhat.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "bencode"
+harness = false
