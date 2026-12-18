@@ -7,8 +7,12 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+thiserror.workspace = true
 arivi-bencode.workspace = true
 arivi-core.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

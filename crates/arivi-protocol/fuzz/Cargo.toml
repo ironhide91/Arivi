@@ -1,0 +1,29 @@
+[package]
+name = "arivi-protocol-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arivi-protocol = { path = ".." }
+libfuzzer-sys = "0.4"
+arivi-core = { path = "../../arivi-core" }
+
+[[bin]]
+name = "magnet"
+path = "fuzz_targets/magnet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replay"
+path = "fuzz_targets/replay.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

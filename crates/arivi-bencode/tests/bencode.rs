@@ -18,6 +18,11 @@ fn reads_every_type_without_copying() -> Result<(), arivi_bencode::Error> {
     assert!(spam.is_some_and(|s| input.as_ptr_range().contains(&s.as_ptr())));
     assert_eq!(root.get(b"c").map(|v| v.raw()), Some(&b"de"[..]));
     assert_eq!(root.raw(), input);
+    let c = root.get(b"c").ok_or(arivi_bencode::Error {
+        kind: ErrorKind::MissingValue,
+        offset: 0,
+    })?;
+    assert_eq!(&input[c.range()], c.raw());
     Ok(())
 }
 
