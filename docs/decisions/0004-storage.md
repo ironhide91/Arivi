@@ -1,0 +1,16 @@
+# ADR 0004: storage and disk I/O
+
+**Blocking core, async shell.** `Storage` is plain blocking code (positional reads and writes on shared file handles). `DiskIo` runs it on dedicated threads behind bounded queues and gives async callers a future. Alternatives: `tokio::fs` (runs on Tokio's blocking pool, whose default limit of 512 threads is no back-pressure); io_uring (Linux only, needs `unsafe` in the usual libraries); memory mapping (needs `unsafe`, and a failed read of a mapped file crashes the process).
+**Two pools**, as libtorrent: reads and writes, and hashing, so a long hash cannot delay serving a peer. Defaults are smaller than libtorrent's 10 + 1 threads; tune with benchmarks at Milestone 10.
+**Back-pressure** at two levels: a bounded job queue, and a byte budget for written data waiting in memory (default 100 MiB, libtorrent's value). Submitting waits when either is full, which will stop a peer task from reading its socket (Milestone 6). Failed writes return their budget; a write larger than the budget takes all of it instead of waiting forever.
+**Positional I/O** (`read_at`/`write_at`, `seek_read`/`seek_write` on Windows): one handle serves many threads. A pool keeps 40 files open (libtorrent's default); evicted handles stay open until their current users finish.
+**Padding is virtual.** Reads give zeros, writes are dropped, so piece hashes still cover it and no `.pad` files appear.
+**Sparse by default** (as libtorrent); `Allocation::Full` sets final sizes. A piece with a hole reads as zeros and is reported `Mismatch`, not `Incomplete`; only a missing or short file is `Incomplete`. The engine must track which pieces it has written rather than infer it from disk.
+**Hashing is streamed** in 256 KiB chunks from a reusable buffer: zero allocations per piece, and bounded memory even for 500 MiB pieces.
+**File priorities.** Storage computes the priority of every piece (highest priority of any wanted non-padding file in it) and does not create `SKIP` files up front. Not done, unlike libtorrent: its `.parts` file for skipped files that share a piece with wanted ones. Here, such boundary bytes are written into the skipped file itself, which is then created partly filled. Revisit when selective download is used in anger.
+**Windows and macOS names.** After core's platform-independent sanitising, storage applies the target's rules: forbidden characters, trailing dots and spaces, reserved device names (`CON`, `NUL`, `COM1`...), and renames names that collide when case is ignored. Not modelled: Unicode normalisation on macOS, NTFS short names. Long paths rely on Rust's standard library using the extended-length form on Windows; that is not tested here.
+**Symbolic links are never created.** Their targets are still unvalidated (ADR 0003).
+**Durability.** Data is written to the page cache; only `flush()` syncs. A crash can lose recent writes, which hash verification detects. Resume data comes at Milestone 10.
+**No free-space check:** the standard library has none, and a full disk surfaces as a write error.
+
+**Verification status of Windows.** The Windows code compiles and passes clippy for the `x86_64-pc-windows-gnu` target (Rust 1.100.1), tests and benchmarks included. The tests have not been run on Windows; CI on `windows-latest` does that on the first push.

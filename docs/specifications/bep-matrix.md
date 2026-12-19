@@ -24,7 +24,7 @@ Nothing is implemented or interoperability-tested yet.
 | 32 | IPv6 DHT | Planned M9 | |
 | 33 | DHT scrapes | Planned M12 | |
 | 42 | DHT security | Planned M9 | |
-| 47 | Padding files | Partial | Parsed, exempt from renaming (M2); storage in M3 |
+| 47 | Padding files | Supported | Parsed (M2); virtual in storage: zeros on read, dropped on write (M3) |
 | 48 | Tracker scrape | Proposed M5 | Added |
 | 52 | BitTorrent v2 | Planned M12 | |
 | 53 | Magnet file selection | Partial | `so` parsed and stored as ranges (M2) |

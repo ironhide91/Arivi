@@ -27,6 +27,7 @@ sha1 = "0.11"        # v1 piece and info hashes
 sha2 = "0.11"        # v2 SHA-256
 dhat = "0.3"         # allocation counting in tests (safe API)
 proptest = "1.12"
+tempfile = "3.27"     # temporary directories in tests
 criterion = "0.8"
 gpui = "0.3"         # Milestone 11
 gpui_platform = "0.3"
@@ -35,6 +36,11 @@ gpui_platform = "0.3"
 unsafe_code = "forbid"
 missing_docs = "warn"
 unreachable_pub = "warn"
+
+[workspace.lints.cargo]
+# Versions are approved up front and used by later milestones.
+unused_workspace_dependencies = "allow"
+unused_dependencies = "allow"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
