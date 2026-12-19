@@ -4,7 +4,7 @@ use arivi_bencode::Ref;
 use sha1::{Digest, Sha1};
 
 use crate::info_hash::{InfoHash, InfoHashV1};
-use crate::path::{TorrentPath, resolve_conflicts, sanitize_component};
+use crate::path::{CaseRule, TorrentPath, resolve_conflicts, sanitize_component};
 use crate::piece::{LayoutError, MAX_PIECE_LENGTH, PieceLayout};
 use crate::types::{FileIndex, PieceIndex};
 
@@ -207,7 +207,10 @@ impl Info {
             return Err(TorrentError::InvalidPieces);
         }
 
-        resolve_conflicts(files.iter_mut().map(|f| (&mut f.path, f.flags.pad)));
+        resolve_conflicts(
+            files.iter_mut().map(|f| (&mut f.path, f.flags.pad)),
+            CaseRule::Sensitive,
+        );
 
         Ok(Self {
             pieces_offset: pieces.range().end - pieces_bytes.len() - dict.range().start,

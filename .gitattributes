@@ -1,0 +1,5 @@
+# Keep line endings stable on every platform; .torrent fixtures must never be converted.
+* text=auto eol=lf
+*.torrent binary
+*.bundle binary
+*.patch -text

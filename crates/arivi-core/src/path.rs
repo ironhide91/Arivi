@@ -6,6 +6,7 @@
 //! Platform-specific rules (Windows reserved names, case-insensitive file
 //! systems) belong to the storage layer.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -23,6 +24,19 @@ const EXTENSION_WINDOW: usize = 9;
 pub struct TorrentPath(Vec<String>);
 
 impl TorrentPath {
+    /// Builds a path from components, or `None` if any is unsafe: no components, or
+    /// a component that is empty, `.`, `..`, or contains `/`, `\\`, NUL or a control character.
+    pub fn new(components: Vec<String>) -> Option<Self> {
+        let safe = |c: &String| {
+            !c.is_empty()
+                && c != "."
+                && c != ".."
+                && !c.contains(['/', '\\', '\0'])
+                && !c.chars().any(char::is_control)
+        };
+        (!components.is_empty() && components.iter().all(safe)).then_some(Self(components))
+    }
+
     /// Builds a path from components that are already safe.
     pub(crate) fn from_safe(components: Vec<String>) -> Self {
         debug_assert!(!components.is_empty());
@@ -48,6 +62,24 @@ impl fmt::Display for TorrentPath {
     /// Components joined by `/`, which is for display; use `components` to build a real path.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0.join("/"))
+    }
+}
+
+/// Whether names that differ only in case are the same file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaseRule {
+    /// `A` and `a` are different files (most Unix file systems).
+    Sensitive,
+    /// `A` and `a` are the same file (Windows, default macOS).
+    Insensitive,
+}
+
+impl CaseRule {
+    fn fold(self, name: &str) -> Cow<'_, str> {
+        match self {
+            Self::Sensitive => Cow::Borrowed(name),
+            Self::Insensitive => Cow::Owned(name.to_lowercase()),
+        }
     }
 }
 
@@ -139,10 +171,12 @@ impl Tree {
 
     /// The index of the component that cannot be used as it is, if any:
     /// a file where a directory is needed, or a file or directory with the same name.
-    fn clash(&self, components: &[String]) -> Option<usize> {
+    fn clash(&self, components: &[String], case: CaseRule) -> Option<usize> {
         let mut node = 0;
         for (index, component) in components.iter().enumerate() {
-            let &child = self.nodes[node].children.get(component)?;
+            let &child = self.nodes[node]
+                .children
+                .get(case.fold(component).as_ref())?;
             let last = index + 1 == components.len();
             let taken = &self.nodes[child];
             if taken.is_file || (last && !taken.children.is_empty()) {
@@ -153,15 +187,17 @@ impl Tree {
         None
     }
 
-    fn insert_file(&mut self, components: &[String]) {
+    fn insert_file(&mut self, components: &[String], case: CaseRule) {
         let mut node = 0;
         for component in components {
-            node = match self.nodes[node].children.get(component) {
+            node = match self.nodes[node].children.get(case.fold(component).as_ref()) {
                 Some(&child) => child,
                 None => {
                     let child = self.nodes.len();
                     self.nodes.push(TreeNode::default());
-                    self.nodes[node].children.insert(component.clone(), child);
+                    self.nodes[node]
+                        .children
+                        .insert(case.fold(component).into_owned(), child);
                     child
                 }
             };
@@ -174,7 +210,11 @@ impl Tree {
 ///
 /// Two files with the same path, or a file `a` next to `a/b`, cannot both exist on
 /// disk. Later entries are renamed. The flag marks entries never written (padding).
-pub(crate) fn resolve_conflicts<'a>(paths: impl Iterator<Item = (&'a mut TorrentPath, bool)>) {
+/// With [`CaseRule::Insensitive`], names that differ only in case also collide.
+pub fn resolve_conflicts<'a>(
+    paths: impl Iterator<Item = (&'a mut TorrentPath, bool)>,
+    case: CaseRule,
+) {
     let mut tree = Tree::new();
     // Remember which suffix was used last, so that a thousand identical names
     // cost a thousand lookups instead of a million. Directories that had to be
@@ -188,7 +228,7 @@ pub(crate) fn resolve_conflicts<'a>(paths: impl Iterator<Item = (&'a mut Torrent
         let components = path.components_mut();
         let last = components.len() - 1;
         let mut originals: Option<Vec<String>> = None;
-        while let Some(index) = tree.clash(components) {
+        while let Some(index) = tree.clash(components, case) {
             let originals = originals.get_or_insert_with(|| components.clone());
             let key = originals[..=index].join("/");
             let suffix = if index == last {
@@ -204,7 +244,7 @@ pub(crate) fn resolve_conflicts<'a>(paths: impl Iterator<Item = (&'a mut Torrent
             };
             components[index] = numbered(&originals[index], suffix);
         }
-        tree.insert_file(components);
+        tree.insert_file(components, case);
     }
 }
 
@@ -332,7 +372,10 @@ mod tests {
             make(&[".pad", "5"]),
             make(&[".pad", "5"]),
         ];
-        resolve_conflicts(paths.iter_mut().enumerate().map(|(i, p)| (p, i >= 6)));
+        resolve_conflicts(
+            paths.iter_mut().enumerate().map(|(i, p)| (p, i >= 6)),
+            CaseRule::Sensitive,
+        );
         let shown: Vec<_> = paths.iter().map(ToString::to_string).collect();
         assert_eq!(
             shown,
@@ -372,11 +415,31 @@ mod oracle_tests {
     }
 
     proptest! {
+        /// After resolving with case folding, no two paths are equal ignoring case,
+        /// and no file is a directory of another, ignoring case.
+        #[test]
+        fn insensitive_results_never_collide(input in paths()) {
+            let mixed: Vec<Vec<String>> = input
+                .iter()
+                .enumerate()
+                .map(|(i, p)| p.iter().map(|c| if i % 2 == 0 { c.to_uppercase() } else { c.clone() }).collect())
+                .collect();
+            let mut list: Vec<_> = mixed.into_iter().map(TorrentPath::from_safe).collect();
+            resolve_conflicts(list.iter_mut().map(|p| (p, false)), CaseRule::Insensitive);
+            let mut files = std::collections::HashSet::new();
+            let mut dirs = std::collections::HashSet::new();
+            for path in &list {
+                let parts: Vec<String> = path.components().iter().map(|c| c.to_lowercase()).collect();
+                prop_assert!(files.insert(parts.join("/")), "case-insensitive duplicate {path}");
+                for k in 1..parts.len() { dirs.insert(parts[..k].join("/")); }
+            }
+            prop_assert!(dirs.is_disjoint(&files));
+        }
         #[test]
         fn tree_matches_the_simple_implementation(input in paths(), pads in prop::collection::vec(any::<bool>(), 30)) {
             let make = || input.iter().cloned().map(TorrentPath::from_safe).collect::<Vec<_>>();
             let (mut fast, mut slow) = (make(), make());
-            resolve_conflicts(fast.iter_mut().zip(pads.iter().copied()));
+            resolve_conflicts(fast.iter_mut().zip(pads.iter().copied()), CaseRule::Sensitive);
             super::tests::reference_resolve_conflicts(slow.iter_mut().zip(pads.iter().copied()));
             prop_assert_eq!(fast, slow);
         }

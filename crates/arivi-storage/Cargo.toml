@@ -8,6 +8,23 @@ publish.workspace = true
 
 [dependencies]
 arivi-core.workspace = true
+bytes.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+# `sync` only: no networking in this crate.
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+arivi-bencode.workspace = true
+criterion.workspace = true
+dhat.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
+
+[[bench]]
+name = "storage"
+harness = false
 
 [lints]
 workspace = true
