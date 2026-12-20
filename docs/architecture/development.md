@@ -29,3 +29,8 @@ A Windows standard library must match the compiler version exactly. With a match
 This compiles Windows-only code but does not run it; CI on `windows-latest` runs the tests. Sanitizers for test binaries:
 `RUSTFLAGS=-Zsanitizer=address cargo test --target x86_64-unknown-linux-gnu` (add `-Zbuild-std` and `memory` for MemorySanitizer;
 use `--lib --tests`, since doc-tests do not support sanitizers).
+
+## Wire protocol test vectors
+
+`tools/gen_wire_vectors.py` is an independent encoder written from the BEP text. Regenerate the fixture with
+`python3 tools/gen_wire_vectors.py > crates/arivi-protocol/tests/fixtures/wire_vectors.txt`; the Rust tests check Arivi against it.

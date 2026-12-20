@@ -2,6 +2,17 @@
 
 use crate::types::{BLOCK_SIZE, PieceIndex};
 
+/// A request for part of a piece, as sent in `request`, `cancel` and `reject` messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BlockRequest {
+    /// The piece.
+    pub piece: PieceIndex,
+    /// Where in the piece the block starts.
+    pub begin: u32,
+    /// How many bytes.
+    pub length: u32,
+}
+
 /// Largest piece length libtorrent accepts: `(2^15 - 1)` blocks.
 pub const MAX_PIECE_LENGTH: u32 = ((1 << 15) - 1) * BLOCK_SIZE;
 /// Largest number of pieces libtorrent accepts.

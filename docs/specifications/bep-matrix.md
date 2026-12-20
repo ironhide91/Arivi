@@ -4,19 +4,19 @@ Nothing is implemented or interoperability-tested yet.
 
 | BEP | Topic | Status | Note |
 |---|---|---|---|
-| 3 | Protocol | Partial | Bencoding done (M1); not interoperability-tested with peers |
-| 5 | DHT | Planned M9 | |
-| 6 | Fast extension | Planned M4 | |
+| 3 | Protocol | Partial | Bencode (M1), metadata (M2), handshake, messages and peer state machine (M4); networking M6; tested against an independent reference, not yet a real peer |
+| 5 | DHT | Partial | `port` message and handshake bit (M4); the DHT itself is M9 |
+| 6 | Fast extension | Supported (not yet tested with a peer) | All five messages, negotiation, allowed-fast set matching the BEP's example, reject and choke semantics (M4) |
 | 7 | IPv6 tracker | Proposed M5 | Added to your list |
 | 9 | Metadata exchange, magnet basics | Partial | Magnet parsing done (M2); exchange is M9 |
-| 10 | Extension protocol | Planned M9 | |
+| 10 | Extension protocol | Partial | Handshake bit and message framing (M4); extension handshake is M9 |
 | 11 | Peer exchange | Proposed M9 | Added |
 | 12 | Multitracker | Partial | `announce-list` tiers parsed (M2); announcing is M5 |
 | 14 | Local discovery | Proposed M9 | Added |
 | 15 | UDP tracker | Planned M5 | |
 | 17 | HTTP seeding | Proposed: not supported | libtorrent 2.0 removed it in favour of BEP 19 |
 | 19 | Web seeds | Proposed M12 | Added |
-| 20 | Peer ID convention | Proposed M4 | Added |
+| 20 | Peer ID convention | Supported | Azureus-style ids built and parsed (M4) |
 | 23 | Compact peers | Planned M5 | |
 | 27 | Private torrents | Partial | Flag parsed (M2); enforcement later |
 | 29 | uTP | Planned M12 | |
