@@ -91,7 +91,11 @@ version = "0.1.0"
 dependencies = [
  "arivi-bencode",
  "arivi-core",
+ "bytes",
+ "criterion",
+ "dhat",
  "proptest",
+ "sha1",
  "thiserror",
 ]
 

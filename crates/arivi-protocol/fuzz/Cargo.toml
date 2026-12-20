@@ -11,6 +11,7 @@ cargo-fuzz = true
 arivi-protocol = { path = ".." }
 libfuzzer-sys = "0.4"
 arivi-core = { path = "../../arivi-core" }
+bytes = "1"
 
 [[bin]]
 name = "magnet"
@@ -22,6 +23,20 @@ bench = false
 [[bin]]
 name = "replay"
 path = "fuzz_targets/replay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replay_wire"
+path = "fuzz_targets/replay_wire.rs"
 test = false
 doc = false
 bench = false
