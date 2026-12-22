@@ -41,4 +41,18 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "tracker"
+path = "fuzz_targets/tracker.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replay_tracker"
+path = "fuzz_targets/replay_tracker.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]

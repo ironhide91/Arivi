@@ -1,6 +1,6 @@
 # Arivi
 
-A BitTorrent client and library in safe Rust. Status: Milestone 4 (wire protocol) in review.
+A BitTorrent client and library in safe Rust. Status: Milestone 5 (trackers) in review.
 
     cargo build --release      # produces target/release/arivi
 
