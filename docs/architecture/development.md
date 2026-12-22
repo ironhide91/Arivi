@@ -34,3 +34,8 @@ use `--lib --tests`, since doc-tests do not support sanitizers).
 
 `tools/gen_wire_vectors.py` is an independent encoder written from the BEP text. Regenerate the fixture with
 `python3 tools/gen_wire_vectors.py > crates/arivi-protocol/tests/fixtures/wire_vectors.txt`; the Rust tests check Arivi against it.
+
+## Reference tracker
+
+`tools/reference_tracker.sh` installs the npm package `bittorrent-tracker` (needs Node.js), serves HTTP and UDP on loopback and runs
+`crates/arivi-protocol/tests/reference_tracker.rs` against it. The test is ignored in a normal `cargo test`.

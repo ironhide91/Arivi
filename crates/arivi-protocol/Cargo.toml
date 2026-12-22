@@ -7,6 +7,12 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+getrandom.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+# No `fs` or process features: networking, timers and channels only.
+tokio = { workspace = true, features = ["net", "time", "io-util", "sync", "rt", "macros"] }
 bytes.workspace = true
 sha1.workspace = true
 thiserror.workspace = true
@@ -17,10 +23,16 @@ arivi-core.workspace = true
 workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }
 criterion.workspace = true
 dhat.workspace = true
 proptest.workspace = true
 
 [[bench]]
 name = "wire"
+harness = false
+
+[[bench]]
+name = "tracker"
 harness = false
